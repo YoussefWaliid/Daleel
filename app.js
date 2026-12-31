@@ -5,10 +5,15 @@
   const STORAGE_KEYS = {
     settings: "daleel_tmdb_settings_v1",
     cache: "daleel_tmdb_cache_v1",
+    discoverCache: "daleel_tmdb_discover_v1",
   };
   const TMDB_API_BASE = "https://api.themoviedb.org/3";
   const TMDB_IMG_BASE = "https://image.tmdb.org/t/p/w500";
   const CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 أيام
+  const DISCOVER_TTL_MS = 1000 * 60 * 60 * 24; // 24 ساعة
+  const AUTO_LOAD_PAGES = 20; // جلب حتى 20 صفحة (~400 مسلسل) تلقائياً
+  const MANUAL_BATCH_PAGES = 5; // عند الضغط لاحقاً يجلب 5 صفحات دفعة واحدة
+  const DISCOVER_CONCURRENCY = 4; // عدد الصفحات المتوازية في كل دفعة
 
   // ألوان سينمائية متناسقة للخلفيات البديلة عندما لا يتوفر بوستر
   const POSTER_PALETTES = [
@@ -625,40 +630,144 @@
     };
   }
 
-  async function discoverMoreFromTmdb() {
+  function loadDiscoverCache() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.discoverCache);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        parsed.language !== state.tmdb.language ||
+        Date.now() - parsed.savedAt >= DISCOVER_TTL_MS ||
+        !Array.isArray(parsed.items)
+      ) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveDiscoverCache() {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.discoverCache,
+        JSON.stringify({
+          language: state.tmdb.language,
+          savedAt: Date.now(),
+          page: state.tmdbDiscover.page,
+          totalPages: state.tmdbDiscover.totalPages,
+          items: state.discoveredSeries,
+        })
+      );
+    } catch {
+      // تجاهل امتلاء التخزين المحلي
+    }
+  }
+
+  function clearDiscoverCache() {
+    try {
+      localStorage.removeItem(STORAGE_KEYS.discoverCache);
+    } catch {
+      // تجاهل
+    }
+  }
+
+  async function fetchDiscoverPage(page) {
+    return tmdbFetch("/discover/tv", {
+      language: state.tmdb.language,
+      with_origin_country: "EG|SY|LB|SA|KW|AE|JO|MA|TN|IQ",
+      sort_by: "popularity.desc",
+      "vote_count.gte": 3,
+      page,
+    });
+  }
+
+  function appendDiscoveredResults(results) {
+    const existingIds = new Set(state.discoveredSeries.map((s) => s.id));
+    results.map(mapTmdbDiscoverItem).forEach((item) => {
+      if (!existingIds.has(item.id)) {
+        existingIds.add(item.id);
+        state.discoveredSeries.push(item);
+      }
+    });
+  }
+
+  async function discoverMoreFromTmdb(pagesToFetch = AUTO_LOAD_PAGES, useCache = false) {
     if (!state.tmdb.enabled || !state.tmdb.apiKey) return;
     if (state.tmdbDiscover.loading) return;
+
+    // تحميل فوري من الكاش عند بدء الصفحة إذا كان متاحاً وحديثاً
+    if (useCache && state.tmdbDiscover.page === 0) {
+      const cached = loadDiscoverCache();
+      if (cached && cached.items.length > 0) {
+        state.discoveredSeries = cached.items;
+        state.tmdbDiscover.page = Number(cached.page) || 1;
+        state.tmdbDiscover.totalPages = Number(cached.totalPages) || state.tmdbDiscover.page;
+        applyCachedTmdbToSeries();
+        populateFilters();
+        renderAll();
+        return;
+      }
+    }
+
     if (state.tmdbDiscover.page >= state.tmdbDiscover.totalPages && state.tmdbDiscover.page > 0) {
       return;
     }
 
-    const nextPage = state.tmdbDiscover.page + 1;
     state.tmdbDiscover.loading = true;
     state.tmdbDiscover.failed = false;
     updateLoadMoreUI();
 
     try {
-      const data = await tmdbFetch("/discover/tv", {
-        language: state.tmdb.language,
-        with_origin_country: "EG|SY|LB|SA|KW|AE|JO|MA|TN|IQ",
-        sort_by: "popularity.desc",
-        "vote_count.gte": 3,
-        page: nextPage,
-      });
+      // إذا لم نبدأ بعد، نجلب الصفحة الأولى أولاً لمعرفة إجمالي الصفحات وعرض نتائج فورية
+      if (state.tmdbDiscover.page === 0) {
+        const firstData = await fetchDiscoverPage(1);
+        state.tmdbDiscover.page = 1;
+        state.tmdbDiscover.totalPages = Math.min(Number(firstData?.total_pages) || 1, 500);
+        appendDiscoveredResults(Array.isArray(firstData?.results) ? firstData.results : []);
+        applyCachedTmdbToSeries();
+        populateFilters();
+        renderAll();
+      }
 
-      const results = Array.isArray(data?.results) ? data.results : [];
-      state.tmdbDiscover.page = Number(data?.page) || nextPage;
-      state.tmdbDiscover.totalPages = Math.min(Number(data?.total_pages) || 1, 500);
+      const targetPage = Math.min(
+        state.tmdbDiscover.totalPages,
+        state.tmdbDiscover.page + Math.max(0, pagesToFetch - (state.tmdbDiscover.page === 1 && pagesToFetch === AUTO_LOAD_PAGES ? 1 : 0))
+      );
 
-      const newItems = results.map(mapTmdbDiscoverItem);
-      const existingIds = new Set(state.discoveredSeries.map((s) => s.id));
-      newItems.forEach((item) => {
-        if (!existingIds.has(item.id)) state.discoveredSeries.push(item);
-      });
+      // جلب باقي الصفحات تلقائياً على دفعات متوازية (4 صفحات في كل دفعة)
+      while (state.tmdbDiscover.page < targetPage) {
+        if (!state.tmdb.enabled) break;
+        const start = state.tmdbDiscover.page + 1;
+        const end = Math.min(targetPage, start + DISCOVER_CONCURRENCY - 1);
+        const batchPages = [];
+        for (let p = start; p <= end; p += 1) batchPages.push(p);
 
-      applyCachedTmdbToSeries();
-      populateFilters();
-      renderAll();
+        const responses = await Promise.all(
+          batchPages.map((p) =>
+            fetchDiscoverPage(p).catch((err) => {
+              if (err?.status === 401) throw err;
+              console.warn(`TMDB discover page ${p} failed:`, err);
+              return null;
+            })
+          )
+        );
+
+        responses.forEach((data) => {
+          if (data && Array.isArray(data.results)) {
+            appendDiscoveredResults(data.results);
+          }
+        });
+        state.tmdbDiscover.page = end;
+
+        applyCachedTmdbToSeries();
+        populateFilters();
+        renderAll();
+      }
+
+      saveDiscoverCache();
     } catch (err) {
       console.warn("TMDB discover failed:", err);
       state.tmdbDiscover.failed = true;
@@ -698,6 +807,8 @@
         item.displaySynopsis = overview;
       }
 
+      saveDiscoverCache();
+
       if (state.selectedId === item.id && !els.detailModal.hidden) {
         renderModalContent(item);
       }
@@ -723,18 +834,18 @@
     els.loadMoreBtn.disabled = state.tmdbDiscover.loading || !hasMore;
 
     if (state.tmdbDiscover.loading) {
-      els.loadMoreBtn.textContent = "جارٍ تحميل المزيد من المسلسلات...";
+      els.loadMoreBtn.textContent = `جارٍ جلب المسلسلات تلقائياً... (صفحة ${state.tmdbDiscover.page})`;
     } else if (!hasMore) {
-      els.loadMoreBtn.textContent = "تم عرض كل المسلسلات المتاحة من TMDB";
+      els.loadMoreBtn.textContent = "تم تحميل جميع المسلسلات المتاحة من TMDB";
     } else {
-      els.loadMoreBtn.textContent = "تحميل المزيد من المسلسلات من TMDB";
+      els.loadMoreBtn.textContent = `تحميل دفعة إضافية من TMDB (${MANUAL_BATCH_PAGES} صفحات)`;
     }
 
     const extraCount = Math.max(0, state.series.length - state.rawSeries.length);
     if (state.tmdbDiscover.failed) {
       els.loadMoreHint.textContent = "تعذّر جلب المزيد حالياً. اضغط لإعادة المحاولة.";
     } else if (extraCount > 0) {
-      els.loadMoreHint.textContent = `تم إضافة ${extraCount} مسلسل عربي ومصري من TMDB (صفحة ${state.tmdbDiscover.page}).`;
+      els.loadMoreHint.textContent = `تم إضافة ${extraCount} مسلسل عربي ومصري من TMDB (${state.tmdbDiscover.page} / ${state.tmdbDiscover.totalPages} صفحة).`;
     } else {
       els.loadMoreHint.textContent = "يجلب مسلسلات مصرية وعربية إضافية مباشرة من TMDB.";
     }
@@ -1070,7 +1181,7 @@
     els.retryBtn.addEventListener("click", loadData);
     els.dismissBannerBtn.addEventListener("click", hideBanner);
     els.openTmdbBtn.addEventListener("click", openTmdbModal);
-    els.loadMoreBtn.addEventListener("click", discoverMoreFromTmdb);
+    els.loadMoreBtn.addEventListener("click", () => discoverMoreFromTmdb(MANUAL_BATCH_PAGES, false));
 
     // إغلاق النوافذ بالزر أو بالضغط على الخلفية
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
@@ -1124,6 +1235,7 @@
     // مسح الكاش
     els.clearTmdbCacheBtn.addEventListener("click", () => {
       clearTmdbCache();
+      clearDiscoverCache();
       state.discoveredSeries = [];
       state.tmdbDiscover = { page: 0, totalPages: 1, loading: false, failed: false };
       applyCachedTmdbToSeries();
@@ -1147,6 +1259,7 @@
       const languageChanged = state.tmdb.language !== language;
       saveTmdbSettings({ enabled, apiKey, language });
       if (!enabled || languageChanged) {
+        clearDiscoverCache();
         state.discoveredSeries = [];
         state.tmdbDiscover = { page: 0, totalPages: 1, loading: false, failed: false };
       }
@@ -1158,7 +1271,7 @@
       if (enabled && apiKey) {
         enrichWithTmdb();
         if (state.tmdbDiscover.page === 0) {
-          discoverMoreFromTmdb();
+          discoverMoreFromTmdb(AUTO_LOAD_PAGES, true);
         }
       } else {
         hideBanner();

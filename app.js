@@ -861,10 +861,15 @@
   /* -------------------- الفلاتر والترتيب -------------------- */
 
   function populateFilters() {
+    const scopedSeries = getOriginScopedSeries();
+
     // التصنيفات
     const genresSet = new Set();
-    state.series.forEach((s) => s.genres.forEach((g) => genresSet.add(g)));
+    scopedSeries.forEach((s) => s.genres.forEach((g) => genresSet.add(g)));
     const genres = ["الكل", ...Array.from(genresSet)];
+    if (!genres.includes(state.activeGenre)) {
+      state.activeGenre = "الكل";
+    }
 
     els.genreChips.innerHTML = "";
     genres.forEach((genre) => {
@@ -882,7 +887,7 @@
 
     // السنوات
     const years = Array.from(
-      new Set(state.series.map((s) => s.year).filter(Boolean))
+      new Set(scopedSeries.map((s) => s.year).filter(Boolean))
     ).sort((a, b) => b - a);
 
     els.yearFilter.innerHTML = "";
@@ -895,6 +900,23 @@
       els.yearFilter.appendChild(opt);
     });
     els.yearFilter.value = years.includes(Number(state.activeYear)) ? state.activeYear : "all";
+    state.activeYear = els.yearFilter.value;
+    if (els.originFilter) els.originFilter.value = state.activeOrigin;
+  }
+
+  function isEgyptianSeries(item) {
+    const country = normalizeArabic(item.country);
+    return country === "مصر" || country.includes("مصر");
+  }
+
+  function getOriginScopedSeries() {
+    if (state.activeOrigin === "eg") {
+      return state.series.filter(isEgyptianSeries);
+    }
+    if (state.activeOrigin === "arab") {
+      return state.series.filter((item) => !isEgyptianSeries(item));
+    }
+    return state.series;
   }
 
   function updateGenreChipStates() {
@@ -907,8 +929,9 @@
 
   function getFilteredAndSortedSeries() {
     const query = normalizeArabic(state.searchQuery);
+    const scoped = getOriginScopedSeries();
 
-    const filtered = state.series.filter((item) => {
+    const filtered = scoped.filter((item) => {
       if (state.activeGenre !== "الكل" && !item.genres.includes(state.activeGenre)) {
         return false;
       }
@@ -948,8 +971,9 @@
   /* -------------------- العرض -------------------- */
 
   function updateHeaderStats() {
-    els.statTotal.textContent = String(state.series.length);
-    const rated = state.series.filter((s) => s.rating > 0);
+    const scoped = getOriginScopedSeries();
+    els.statTotal.textContent = String(scoped.length);
+    const rated = scoped.filter((s) => s.rating > 0);
     if (rated.length) {
       const avg = rated.reduce((sum, s) => sum + s.rating, 0) / rated.length;
       els.statAvg.textContent = avg.toFixed(1);
@@ -968,13 +992,21 @@
   }
 
   function renderGrid() {
+    const scoped = getOriginScopedSeries();
     const list = getFilteredAndSortedSeries();
     els.seriesGrid.innerHTML = "";
 
+    const originLabel =
+      state.activeOrigin === "eg"
+        ? "مصري"
+        : state.activeOrigin === "arab"
+          ? "عربي"
+          : "مصري وعربي";
+
     els.resultsCount.textContent =
-      list.length === state.series.length
-        ? `عرض ${list.length} مسلسل`
-        : `عرض ${list.length} من أصل ${state.series.length} مسلسل`;
+      list.length === scoped.length
+        ? `عرض ${list.length} مسلسل (${originLabel})`
+        : `عرض ${list.length} من أصل ${scoped.length} مسلسل (${originLabel})`;
 
     if (list.length === 0) {
       els.emptyState.hidden = false;
@@ -1162,6 +1194,12 @@
       renderGrid();
     });
 
+    els.originFilter.addEventListener("change", () => {
+      state.activeOrigin = els.originFilter.value;
+      populateFilters();
+      renderAll();
+    });
+
     els.yearFilter.addEventListener("change", () => {
       state.activeYear = els.yearFilter.value;
       renderGrid();
@@ -1174,15 +1212,17 @@
 
     els.resetFiltersBtn.addEventListener("click", () => {
       state.searchQuery = "";
+      state.activeOrigin = "eg";
       state.activeGenre = "الكل";
       state.activeYear = "all";
       state.sortBy = "rating-desc";
       els.searchInput.value = "";
       els.clearSearchBtn.hidden = true;
+      els.originFilter.value = "eg";
       els.yearFilter.value = "all";
       els.sortSelect.value = "rating-desc";
-      updateGenreChipStates();
-      renderGrid();
+      populateFilters();
+      renderAll();
     });
 
     els.retryBtn.addEventListener("click", loadData);

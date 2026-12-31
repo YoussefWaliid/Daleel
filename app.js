@@ -22,8 +22,35 @@
     ["#2f3a2e", "#101610"],
   ];
 
+  const TMDB_GENRE_MAP = {
+    18: "دراما",
+    35: "كوميدي",
+    10759: "أكشن",
+    9648: "تشويق",
+    80: "جريمة",
+    10751: "عائلي",
+    10765: "خيال علمي",
+    10749: "رومانسي",
+    10768: "سياسي",
+    99: "وثائقي",
+  };
+
+  const COUNTRY_MAP = {
+    EG: "مصر",
+    SY: "سوريا",
+    LB: "لبنان",
+    SA: "السعودية",
+    KW: "الكويت",
+    AE: "الإمارات",
+    JO: "الأردن",
+    MA: "المغرب",
+    TN: "تونس",
+    IQ: "العراق",
+  };
+
   const state = {
     rawSeries: [],
+    discoveredSeries: [],
     series: [],
     lastUpdated: "",
     activeGenre: "الكل",
@@ -35,6 +62,12 @@
     tmdb: loadTmdbSettings(),
     tmdbCache: loadTmdbCache(),
     enrichmentRunId: 0,
+    tmdbDiscover: {
+      page: 0,
+      totalPages: 1,
+      loading: false,
+      failed: false,
+    },
   };
 
   const els = {
@@ -56,6 +89,9 @@
     dismissBannerBtn: document.getElementById("dismissBannerBtn"),
 
     seriesGrid: document.getElementById("seriesGrid"),
+    loadMoreWrap: document.getElementById("loadMoreWrap"),
+    loadMoreBtn: document.getElementById("loadMoreBtn"),
+    loadMoreHint: document.getElementById("loadMoreHint"),
     emptyState: document.getElementById("emptyState"),
     resetFiltersBtn: document.getElementById("resetFiltersBtn"),
     errorState: document.getElementById("errorState"),
@@ -312,7 +348,7 @@
   }
 
   function applyCachedTmdbToSeries() {
-    state.series = state.rawSeries.map((base) => {
+    const baseMerged = state.rawSeries.map((base) => {
       const clone = { ...base };
       if (!state.tmdb.enabled || !state.tmdb.apiKey) {
         clone.tmdb = null;
@@ -330,6 +366,27 @@
       }
       return clone;
     });
+
+    if (!state.tmdb.enabled || !state.tmdb.apiKey || !state.discoveredSeries.length) {
+      state.series = baseMerged;
+      return;
+    }
+
+    const seenTitles = new Set(baseMerged.map((item) => normalizeArabic(item.title)));
+    const seenTmdbIds = new Set(
+      baseMerged.map((item) => item.tmdb?.tmdbId).filter(Boolean)
+    );
+
+    const extras = state.discoveredSeries.filter((item) => {
+      if (item.tmdb?.tmdbId && seenTmdbIds.has(item.tmdb.tmdbId)) return false;
+      const normTitle = normalizeArabic(item.title);
+      if (normTitle && seenTitles.has(normTitle)) return false;
+      seenTitles.add(normTitle);
+      if (item.tmdb?.tmdbId) seenTmdbIds.add(item.tmdb.tmdbId);
+      return true;
+    });
+
+    state.series = [...baseMerged, ...extras];
   }
 
   function getCacheKey(item) {
@@ -374,6 +431,9 @@
 
       if (state.tmdb.enabled && state.tmdb.apiKey) {
         enrichWithTmdb();
+        if (state.tmdbDiscover.page === 0) {
+          discoverMoreFromTmdb();
+        }
       }
     } catch (err) {
       console.error("Failed to load data.json:", err);
@@ -521,12 +581,171 @@
     }
   }
 
+  function mapTmdbDiscoverItem(raw) {
+    const firstAir = raw.first_air_date || "";
+    const year = firstAir ? Number(firstAir.slice(0, 4)) || null : null;
+    const countryCodes = Array.isArray(raw.origin_country) ? raw.origin_country : [];
+    const country = COUNTRY_MAP[countryCodes[0]] || (countryCodes[0] || "عربي");
+    const genres = (Array.isArray(raw.genre_ids) ? raw.genre_ids : [])
+      .map((gid) => TMDB_GENRE_MAP[gid])
+      .filter(Boolean);
+    const posterUrl = raw.poster_path ? `${TMDB_IMG_BASE}${raw.poster_path}` : "";
+    const rating = Number(raw.vote_average || 0);
+    const overview = String(raw.overview || "").trim();
+
+    return {
+      id: `tmdb-${raw.id}`,
+      title: String(raw.name || raw.original_name || "بدون عنوان").trim(),
+      original_title: raw.original_name ? String(raw.original_name).trim() : "",
+      year,
+      country,
+      rating: rating > 0 ? Math.round(rating * 10) / 10 : 0,
+      rating_source: "TMDB",
+      votes: Number(raw.vote_count) || 0,
+      genres: genres.length ? genres.slice(0, 3) : ["دراما"],
+      episodes: null,
+      synopsis: overview,
+      cast: [],
+      poster: posterUrl,
+      elcinema_url: "",
+      tmdb: {
+        tmdbId: raw.id,
+        posterUrl,
+        overview,
+        rating: rating > 0 ? Math.round(rating * 10) / 10 : 0,
+        voteCount: Number(raw.vote_count) || 0,
+        episodes: null,
+        cast: [],
+        detailsLoaded: false,
+      },
+      displayPoster: posterUrl,
+      displaySynopsis: overview,
+      displayCast: [],
+      displayEpisodes: null,
+    };
+  }
+
+  async function discoverMoreFromTmdb() {
+    if (!state.tmdb.enabled || !state.tmdb.apiKey) return;
+    if (state.tmdbDiscover.loading) return;
+    if (state.tmdbDiscover.page >= state.tmdbDiscover.totalPages && state.tmdbDiscover.page > 0) {
+      return;
+    }
+
+    const nextPage = state.tmdbDiscover.page + 1;
+    state.tmdbDiscover.loading = true;
+    state.tmdbDiscover.failed = false;
+    updateLoadMoreUI();
+
+    try {
+      const data = await tmdbFetch("/discover/tv", {
+        language: state.tmdb.language,
+        with_origin_country: "EG|SY|LB|SA|KW|AE|JO|MA|TN|IQ",
+        sort_by: "popularity.desc",
+        "vote_count.gte": 3,
+        page: nextPage,
+      });
+
+      const results = Array.isArray(data?.results) ? data.results : [];
+      state.tmdbDiscover.page = Number(data?.page) || nextPage;
+      state.tmdbDiscover.totalPages = Math.min(Number(data?.total_pages) || 1, 500);
+
+      const newItems = results.map(mapTmdbDiscoverItem);
+      const existingIds = new Set(state.discoveredSeries.map((s) => s.id));
+      newItems.forEach((item) => {
+        if (!existingIds.has(item.id)) state.discoveredSeries.push(item);
+      });
+
+      applyCachedTmdbToSeries();
+      populateFilters();
+      renderAll();
+    } catch (err) {
+      console.warn("TMDB discover failed:", err);
+      state.tmdbDiscover.failed = true;
+      if (err?.status === 401) {
+        showBanner("مفتاح TMDB API غير صالح (401). تحقق من المفتاح في إعدادات TMDB.", true);
+      }
+    } finally {
+      state.tmdbDiscover.loading = false;
+      updateLoadMoreUI();
+    }
+  }
+
+  async function ensureDiscoveredDetails(item) {
+    if (!state.tmdb.enabled || !state.tmdb.apiKey) return;
+    if (!item?.id?.startsWith("tmdb-") || !item.tmdb?.tmdbId || item.tmdb.detailsLoaded) return;
+
+    try {
+      const details = await tmdbFetch(`/tv/${item.tmdb.tmdbId}`, {
+        language: state.tmdb.language,
+        append_to_response: "credits",
+      });
+      const castNames = Array.isArray(details?.credits?.cast)
+        ? details.credits.cast.slice(0, 8).map((c) => c.name).filter(Boolean)
+        : [];
+      const episodes = Number(details?.number_of_episodes) || item.displayEpisodes;
+      const overview = (details?.overview || item.displaySynopsis || "").trim();
+
+      item.tmdb.detailsLoaded = true;
+      item.tmdb.cast = castNames;
+      item.tmdb.episodes = episodes;
+      item.cast = castNames;
+      item.displayCast = castNames;
+      item.episodes = episodes;
+      item.displayEpisodes = episodes;
+      if (overview) {
+        item.synopsis = overview;
+        item.displaySynopsis = overview;
+      }
+
+      if (state.selectedId === item.id && !els.detailModal.hidden) {
+        renderModalContent(item);
+      }
+      renderGrid();
+    } catch (err) {
+      console.warn(`Failed to fetch TMDB details for ${item.title}:`, err);
+    }
+  }
+
+  function updateLoadMoreUI() {
+    const active = state.tmdb.enabled && Boolean(state.tmdb.apiKey);
+    if (!els.loadMoreWrap) return;
+    if (!active) {
+      els.loadMoreWrap.hidden = true;
+      return;
+    }
+
+    const hasMore =
+      state.tmdbDiscover.page === 0 ||
+      state.tmdbDiscover.page < state.tmdbDiscover.totalPages;
+
+    els.loadMoreWrap.hidden = false;
+    els.loadMoreBtn.disabled = state.tmdbDiscover.loading || !hasMore;
+
+    if (state.tmdbDiscover.loading) {
+      els.loadMoreBtn.textContent = "جارٍ تحميل المزيد من المسلسلات...";
+    } else if (!hasMore) {
+      els.loadMoreBtn.textContent = "تم عرض كل المسلسلات المتاحة من TMDB";
+    } else {
+      els.loadMoreBtn.textContent = "تحميل المزيد من المسلسلات من TMDB";
+    }
+
+    const extraCount = Math.max(0, state.series.length - state.rawSeries.length);
+    if (state.tmdbDiscover.failed) {
+      els.loadMoreHint.textContent = "تعذّر جلب المزيد حالياً. اضغط لإعادة المحاولة.";
+    } else if (extraCount > 0) {
+      els.loadMoreHint.textContent = `تم إضافة ${extraCount} مسلسل عربي ومصري من TMDB (صفحة ${state.tmdbDiscover.page}).`;
+    } else {
+      els.loadMoreHint.textContent = "يجلب مسلسلات مصرية وعربية إضافية مباشرة من TMDB.";
+    }
+  }
+
   /* -------------------- الفلاتر والترتيب -------------------- */
 
   function populateFilters() {
     // التصنيفات
     const genresSet = new Set();
-    state.rawSeries.forEach((s) => s.genres.forEach((g) => genresSet.add(g)));
+    state.series.forEach((s) => s.genres.forEach((g) => genresSet.add(g)));
     const genres = ["الكل", ...Array.from(genresSet)];
 
     els.genreChips.innerHTML = "";
@@ -545,7 +764,7 @@
 
     // السنوات
     const years = Array.from(
-      new Set(state.rawSeries.map((s) => s.year).filter(Boolean))
+      new Set(state.series.map((s) => s.year).filter(Boolean))
     ).sort((a, b) => b - a);
 
     els.yearFilter.innerHTML = "";
@@ -557,7 +776,7 @@
       opt.value = String(year);
       els.yearFilter.appendChild(opt);
     });
-    els.yearFilter.value = state.activeYear;
+    els.yearFilter.value = years.includes(Number(state.activeYear)) ? state.activeYear : "all";
   }
 
   function updateGenreChipStates() {
@@ -627,6 +846,7 @@
   function renderAll() {
     updateHeaderStats();
     renderGrid();
+    updateLoadMoreUI();
   }
 
   function renderGrid() {
@@ -793,6 +1013,7 @@
     state.selectedId = id;
     renderModalContent(item);
     openModal(els.detailModal, triggerEl);
+    ensureDiscoveredDetails(item);
   }
 
   function openTmdbModal() {
@@ -846,6 +1067,7 @@
     els.retryBtn.addEventListener("click", loadData);
     els.dismissBannerBtn.addEventListener("click", hideBanner);
     els.openTmdbBtn.addEventListener("click", openTmdbModal);
+    els.loadMoreBtn.addEventListener("click", discoverMoreFromTmdb);
 
     // إغلاق النوافذ بالزر أو بالضغط على الخلفية
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
@@ -899,7 +1121,10 @@
     // مسح الكاش
     els.clearTmdbCacheBtn.addEventListener("click", () => {
       clearTmdbCache();
+      state.discoveredSeries = [];
+      state.tmdbDiscover = { page: 0, totalPages: 1, loading: false, failed: false };
       applyCachedTmdbToSeries();
+      populateFilters();
       renderAll();
       setSettingsFeedback("تم مسح الذاكرة المؤقتة لبيانات TMDB.", "success");
     });
@@ -916,13 +1141,22 @@
         return;
       }
 
+      const languageChanged = state.tmdb.language !== language;
       saveTmdbSettings({ enabled, apiKey, language });
+      if (!enabled || languageChanged) {
+        state.discoveredSeries = [];
+        state.tmdbDiscover = { page: 0, totalPages: 1, loading: false, failed: false };
+      }
       applyCachedTmdbToSeries();
+      populateFilters();
       renderAll();
       closeModal(els.tmdbModal);
 
       if (enabled && apiKey) {
         enrichWithTmdb();
+        if (state.tmdbDiscover.page === 0) {
+          discoverMoreFromTmdb();
+        }
       } else {
         hideBanner();
       }

@@ -1,0 +1,939 @@
+(() => {
+  "use strict";
+
+  const DATA_URL = "data.json";
+  const STORAGE_KEYS = {
+    settings: "daleel_tmdb_settings_v1",
+    cache: "daleel_tmdb_cache_v1",
+  };
+  const TMDB_API_BASE = "https://api.themoviedb.org/3";
+  const TMDB_IMG_BASE = "https://image.tmdb.org/t/p/w500";
+  const CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 أيام
+
+  // ألوان سينمائية متناسقة للخلفيات البديلة عندما لا يتوفر بوستر
+  const POSTER_PALETTES = [
+    ["#2c3e50", "#11161f"],
+    ["#3b2a26", "#141010"],
+    ["#1f3a3d", "#0e1518"],
+    ["#3a3220", "#14120e"],
+    ["#2c3340", "#101319"],
+    ["#40292c", "#150e10"],
+    ["#243647", "#0e141c"],
+    ["#2f3a2e", "#101610"],
+  ];
+
+  const state = {
+    rawSeries: [],
+    series: [],
+    lastUpdated: "",
+    activeGenre: "الكل",
+    activeYear: "all",
+    sortBy: "rating-desc",
+    searchQuery: "",
+    selectedId: null,
+    lastFocusedEl: null,
+    tmdb: loadTmdbSettings(),
+    tmdbCache: loadTmdbCache(),
+    enrichmentRunId: 0,
+  };
+
+  const els = {
+    statTotal: document.getElementById("statTotal"),
+    statAvg: document.getElementById("statAvg"),
+    openTmdbBtn: document.getElementById("openTmdbBtn"),
+    tmdbStatusDot: document.getElementById("tmdbStatusDot"),
+
+    searchInput: document.getElementById("searchInput"),
+    clearSearchBtn: document.getElementById("clearSearchBtn"),
+    yearFilter: document.getElementById("yearFilter"),
+    sortSelect: document.getElementById("sortSelect"),
+    genreChips: document.getElementById("genreChips"),
+
+    resultsCount: document.getElementById("resultsCount"),
+    lastUpdated: document.getElementById("lastUpdated"),
+    tmdbBanner: document.getElementById("tmdbBanner"),
+    tmdbBannerText: document.getElementById("tmdbBannerText"),
+    dismissBannerBtn: document.getElementById("dismissBannerBtn"),
+
+    seriesGrid: document.getElementById("seriesGrid"),
+    emptyState: document.getElementById("emptyState"),
+    resetFiltersBtn: document.getElementById("resetFiltersBtn"),
+    errorState: document.getElementById("errorState"),
+    errorMessage: document.getElementById("errorMessage"),
+    retryBtn: document.getElementById("retryBtn"),
+
+    detailModal: document.getElementById("detailModal"),
+    modalPoster: document.getElementById("modalPoster"),
+    modalTitle: document.getElementById("modalTitle"),
+    modalOriginalTitle: document.getElementById("modalOriginalTitle"),
+    modalMetaRow: document.getElementById("modalMetaRow"),
+    modalRatingsBox: document.getElementById("modalRatingsBox"),
+    modalGenres: document.getElementById("modalGenres"),
+    modalSynopsis: document.getElementById("modalSynopsis"),
+    modalCast: document.getElementById("modalCast"),
+    btnElcinema: document.getElementById("btnElcinema"),
+    btnYoutube: document.getElementById("btnYoutube"),
+    btnGoogle: document.getElementById("btnGoogle"),
+
+    tmdbModal: document.getElementById("tmdbModal"),
+    tmdbForm: document.getElementById("tmdbForm"),
+    tmdbEnabled: document.getElementById("tmdbEnabled"),
+    tmdbApiKey: document.getElementById("tmdbApiKey"),
+    tmdbLanguage: document.getElementById("tmdbLanguage"),
+    toggleKeyVisibility: document.getElementById("toggleKeyVisibility"),
+    testTmdbBtn: document.getElementById("testTmdbBtn"),
+    clearTmdbCacheBtn: document.getElementById("clearTmdbCacheBtn"),
+    tmdbFeedback: document.getElementById("tmdbFeedback"),
+  };
+
+  /* -------------------- أدوات مساعدة -------------------- */
+
+  function normalizeArabic(value) {
+    return String(value || "")
+      .toLowerCase()
+      .replace(/[\u064B-\u065F\u0670]/g, "") // إزالة التشكيل
+      .replace(/[أإآٱ]/g, "ا")
+      .replace(/ة/g, "ه")
+      .replace(/ى/g, "ي")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function hashString(str) {
+    let hash = 0;
+    const s = String(str || "");
+    for (let i = 0; i < s.length; i += 1) {
+      hash = (hash << 5) - hash + s.charCodeAt(i);
+      hash |= 0;
+    }
+    return Math.abs(hash);
+  }
+
+  function getPalette(seed) {
+    return POSTER_PALETTES[hashString(seed) % POSTER_PALETTES.length];
+  }
+
+  function formatRating(num) {
+    const val = Number(num);
+    if (!Number.isFinite(val) || val <= 0) return "—";
+    return val.toFixed(1);
+  }
+
+  function formatDateArabic(isoString) {
+    if (!isoString) return "";
+    const date = new Date(isoString);
+    if (Number.isNaN(date.getTime())) return "";
+    try {
+      return new Intl.DateTimeFormat("ar-EG", {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+      }).format(date);
+    } catch {
+      return date.toISOString().slice(0, 10);
+    }
+  }
+
+  function createEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+
+  function createStarIcon(size = 13) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "currentColor");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute(
+      "d",
+      "M12 2l2.9 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l7.1-1.01L12 2z"
+    );
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function buildPosterFallback(item) {
+    const [colorA, colorB] = getPalette(item.id || item.title);
+    const wrap = createEl("div", "poster-fallback");
+    wrap.style.setProperty("--pf-a", colorA);
+    wrap.style.setProperty("--pf-b", colorB);
+
+    const top = createEl("div", "pf-top");
+    top.appendChild(createEl("span", "pf-year", item.year || ""));
+
+    const bottom = createEl("div", "pf-bottom");
+    bottom.appendChild(createEl("div", "pf-title", item.title));
+    const metaParts = [item.country, item.genres?.[0]].filter(Boolean);
+    if (metaParts.length) {
+      bottom.appendChild(createEl("div", "pf-meta", metaParts.join(" • ")));
+    }
+
+    wrap.append(top, bottom);
+    return wrap;
+  }
+
+  function buildPosterMedia(item) {
+    const url = item.displayPoster || item.poster;
+    if (url) {
+      const img = document.createElement("img");
+      img.className = "poster-img";
+      img.src = url;
+      img.alt = `بوستر مسلسل ${item.title}`;
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.addEventListener("error", () => {
+        img.replaceWith(buildPosterFallback(item));
+      });
+      return img;
+    }
+    return buildPosterFallback(item);
+  }
+
+  function showBanner(message, isError = false) {
+    els.tmdbBannerText.textContent = message;
+    els.tmdbBanner.classList.toggle("is-error", isError);
+    els.tmdbBanner.hidden = false;
+  }
+
+  function hideBanner() {
+    els.tmdbBanner.hidden = true;
+  }
+
+  function setSettingsFeedback(message, type = "info") {
+    if (!message) {
+      els.tmdbFeedback.hidden = true;
+      return;
+    }
+    els.tmdbFeedback.textContent = message;
+    els.tmdbFeedback.className = "settings-feedback";
+    if (type === "success") els.tmdbFeedback.classList.add("success");
+    if (type === "error") els.tmdbFeedback.classList.add("error");
+    els.tmdbFeedback.hidden = false;
+  }
+
+  /* -------------------- التخزين المحلي (TMDB) -------------------- */
+
+  function loadTmdbSettings() {
+    const defaults = { enabled: false, apiKey: "", language: "ar-EG" };
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.settings);
+      if (!raw) return defaults;
+      const parsed = JSON.parse(raw);
+      return {
+        enabled: Boolean(parsed.enabled),
+        apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey.trim() : "",
+        language: parsed.language || "ar-EG",
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  function saveTmdbSettings(settings) {
+    state.tmdb = {
+      enabled: Boolean(settings.enabled),
+      apiKey: String(settings.apiKey || "").trim(),
+      language: settings.language || "ar-EG",
+    };
+    try {
+      localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(state.tmdb));
+    } catch {
+      // تجاهل أخطاء التخزين في الوضع الخاص
+    }
+    updateTmdbStatusUI();
+  }
+
+  function loadTmdbCache() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.cache);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveTmdbCache() {
+    try {
+      localStorage.setItem(STORAGE_KEYS.cache, JSON.stringify(state.tmdbCache));
+    } catch {
+      // تجاهل امتلاء الكاش
+    }
+  }
+
+  function clearTmdbCache() {
+    state.tmdbCache = {};
+    try {
+      localStorage.removeItem(STORAGE_KEYS.cache);
+    } catch {
+      // تجاهل
+    }
+  }
+
+  function updateTmdbStatusUI() {
+    const active = state.tmdb.enabled && Boolean(state.tmdb.apiKey);
+    els.tmdbStatusDot.classList.toggle("active", active);
+    els.openTmdbBtn.title = active
+      ? "الربط مع TMDB مفعّل"
+      : "انقر لضبط أو تفعيل الربط مع TMDB API";
+  }
+
+  /* -------------------- تحميل ودمج البيانات -------------------- */
+
+  function normalizeSeriesList(payload) {
+    const list = Array.isArray(payload) ? payload : payload?.series;
+    if (!Array.isArray(list)) return [];
+
+    return list.map((item, idx) => ({
+      id: item.id || `series-${idx + 1}`,
+      title: String(item.title || "بدون عنوان").trim(),
+      original_title: item.original_title ? String(item.original_title).trim() : "",
+      year: Number(item.year) || null,
+      country: item.country ? String(item.country).trim() : "",
+      rating: Number.isFinite(Number(item.rating)) ? Number(item.rating) : 0,
+      rating_source: item.rating_source || "ElCinema",
+      votes: Number(item.votes) || 0,
+      genres: Array.isArray(item.genres) ? item.genres.filter(Boolean) : [],
+      episodes: Number(item.episodes) || null,
+      synopsis: item.synopsis ? String(item.synopsis).trim() : "",
+      cast: Array.isArray(item.cast) ? item.cast.filter(Boolean) : [],
+      poster: item.poster ? String(item.poster).trim() : "",
+      elcinema_url: item.elcinema_url ? String(item.elcinema_url).trim() : "",
+      tmdb: null,
+      displayPoster: item.poster ? String(item.poster).trim() : "",
+      displaySynopsis: item.synopsis ? String(item.synopsis).trim() : "",
+      displayCast: Array.isArray(item.cast) ? item.cast.filter(Boolean) : [],
+      displayEpisodes: Number(item.episodes) || null,
+    }));
+  }
+
+  function applyCachedTmdbToSeries() {
+    state.series = state.rawSeries.map((base) => {
+      const clone = { ...base };
+      if (!state.tmdb.enabled || !state.tmdb.apiKey) {
+        clone.tmdb = null;
+        clone.displayPoster = base.poster;
+        clone.displaySynopsis = base.synopsis;
+        clone.displayCast = base.cast;
+        clone.displayEpisodes = base.episodes;
+        return clone;
+      }
+
+      const cacheKey = getCacheKey(base);
+      const cached = state.tmdbCache[cacheKey];
+      if (cached && Date.now() - cached.savedAt < CACHE_TTL_MS && cached.data) {
+        return mergeTmdbData(clone, cached.data);
+      }
+      return clone;
+    });
+  }
+
+  function getCacheKey(item) {
+    return `${state.tmdb.language}::${item.id}::${item.year || ""}`;
+  }
+
+  function mergeTmdbData(item, tmdbData) {
+    const merged = { ...item, tmdb: tmdbData };
+    if (tmdbData.posterUrl) merged.displayPoster = tmdbData.posterUrl;
+    if (!merged.displaySynopsis && tmdbData.overview) {
+      merged.displaySynopsis = tmdbData.overview;
+    }
+    if ((!merged.displayCast || merged.displayCast.length === 0) && tmdbData.cast?.length) {
+      merged.displayCast = tmdbData.cast;
+    }
+    if (!merged.displayEpisodes && tmdbData.episodes) {
+      merged.displayEpisodes = tmdbData.episodes;
+    }
+    if ((!merged.rating || merged.rating <= 0) && tmdbData.rating > 0) {
+      merged.rating = tmdbData.rating;
+      merged.rating_source = "TMDB";
+    }
+    return merged;
+  }
+
+  async function loadData() {
+    els.errorState.hidden = true;
+    els.resultsCount.textContent = "جارٍ تحميل المسلسلات...";
+    try {
+      const response = await fetch(`${DATA_URL}?t=${Date.now()}`);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const payload = await response.json();
+      state.lastUpdated = payload?.last_updated || "";
+      state.rawSeries = normalizeSeriesList(payload);
+      applyCachedTmdbToSeries();
+
+      populateFilters();
+      updateHeaderStats();
+      renderAll();
+
+      if (state.tmdb.enabled && state.tmdb.apiKey) {
+        enrichWithTmdb();
+      }
+    } catch (err) {
+      console.error("Failed to load data.json:", err);
+      els.seriesGrid.innerHTML = "";
+      els.emptyState.hidden = true;
+      els.errorState.hidden = false;
+      els.resultsCount.textContent = "";
+      els.errorMessage.textContent =
+        "تأكد من وجود ملف data.json بجانب index.html، وأن الموقع يعمل عبر خادم محلي أو GitHub Pages.";
+    }
+  }
+
+  /* -------------------- TMDB API -------------------- */
+
+  async function tmdbFetch(path, params = {}, apiKeyOverride = null) {
+    const key = apiKeyOverride ?? state.tmdb.apiKey;
+    const url = new URL(`${TMDB_API_BASE}${path}`);
+    url.searchParams.set("api_key", key);
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") {
+        url.searchParams.set(k, String(v));
+      }
+    });
+    const res = await fetch(url.toString());
+    if (!res.ok) {
+      const err = new Error(`TMDB HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return res.json();
+  }
+
+  async function fetchSeriesFromTmdb(item) {
+    const queries = [item.title, item.original_title].filter(Boolean);
+    let bestMatch = null;
+
+    for (const q of queries) {
+      const searchRes = await tmdbFetch("/search/tv", {
+        query: q,
+        language: state.tmdb.language,
+        first_air_date_year: item.year || undefined,
+      });
+      if (searchRes?.results?.length) {
+        bestMatch = searchRes.results[0];
+        break;
+      }
+
+      // محاولة ثانية بدون تقييد السنة في حال اختلاف سنة العرض
+      const fallbackRes = await tmdbFetch("/search/tv", {
+        query: q,
+        language: state.tmdb.language,
+      });
+      if (fallbackRes?.results?.length) {
+        bestMatch = fallbackRes.results[0];
+        break;
+      }
+    }
+
+    if (!bestMatch) return null;
+
+    const details = await tmdbFetch(`/tv/${bestMatch.id}`, {
+      language: state.tmdb.language,
+      append_to_response: "credits",
+    });
+
+    const castNames = Array.isArray(details?.credits?.cast)
+      ? details.credits.cast.slice(0, 8).map((c) => c.name).filter(Boolean)
+      : [];
+
+    return {
+      tmdbId: bestMatch.id,
+      posterUrl: details?.poster_path
+        ? `${TMDB_IMG_BASE}${details.poster_path}`
+        : bestMatch.poster_path
+          ? `${TMDB_IMG_BASE}${bestMatch.poster_path}`
+          : "",
+      overview: (details?.overview || bestMatch.overview || "").trim(),
+      rating: Number(details?.vote_average || bestMatch.vote_average || 0),
+      voteCount: Number(details?.vote_count || bestMatch.vote_count || 0),
+      episodes: Number(details?.number_of_episodes) || null,
+      cast: castNames,
+    };
+  }
+
+  async function enrichWithTmdb() {
+    if (!state.tmdb.enabled || !state.tmdb.apiKey) return;
+    const runId = ++state.enrichmentRunId;
+
+    const missing = state.rawSeries.filter((item) => {
+      const cached = state.tmdbCache[getCacheKey(item)];
+      return !cached || Date.now() - cached.savedAt >= CACHE_TTL_MS;
+    });
+
+    if (missing.length === 0) {
+      applyCachedTmdbToSeries();
+      renderAll();
+      return;
+    }
+
+    showBanner(`جارٍ تحديث البوسترات والتفاصيل من TMDB (${missing.length} مسلسل)...`);
+    let authFailed = false;
+    let updatedCount = 0;
+
+    // تنفيذ الطلبات على دفعات صغيرة (3 بالتوازي) لتفادي الضغط على الـ API
+    const batchSize = 3;
+    for (let i = 0; i < missing.length; i += batchSize) {
+      if (runId !== state.enrichmentRunId) return;
+      const batch = missing.slice(i, i + batchSize);
+
+      await Promise.all(
+        batch.map(async (item) => {
+          try {
+            const data = await fetchSeriesFromTmdb(item);
+            if (runId !== state.enrichmentRunId) return;
+            state.tmdbCache[getCacheKey(item)] = { savedAt: Date.now(), data };
+            if (data) updatedCount += 1;
+          } catch (err) {
+            if (err?.status === 401) {
+              authFailed = true;
+            } else {
+              console.warn(`TMDB lookup failed for "${item.title}":`, err);
+            }
+          }
+        })
+      );
+
+      if (authFailed) break;
+      saveTmdbCache();
+      applyCachedTmdbToSeries();
+      renderAll();
+      if (state.selectedId) {
+        const openItem = state.series.find((s) => s.id === state.selectedId);
+        if (openItem && !els.detailModal.hidden) renderModalContent(openItem);
+      }
+    }
+
+    if (runId !== state.enrichmentRunId) return;
+    if (authFailed) {
+      showBanner("مفتاح TMDB API غير صالح (401). تحقق من المفتاح في إعدادات TMDB.", true);
+    } else if (updatedCount > 0) {
+      showBanner(`تم تحديث بيانات ${updatedCount} مسلسل بنجاح من TMDB.`);
+      setTimeout(hideBanner, 4500);
+    } else {
+      hideBanner();
+    }
+  }
+
+  /* -------------------- الفلاتر والترتيب -------------------- */
+
+  function populateFilters() {
+    // التصنيفات
+    const genresSet = new Set();
+    state.rawSeries.forEach((s) => s.genres.forEach((g) => genresSet.add(g)));
+    const genres = ["الكل", ...Array.from(genresSet)];
+
+    els.genreChips.innerHTML = "";
+    genres.forEach((genre) => {
+      const btn = createEl("button", "genre-chip", genre);
+      btn.type = "button";
+      btn.classList.toggle("active", genre === state.activeGenre);
+      btn.setAttribute("aria-pressed", String(genre === state.activeGenre));
+      btn.addEventListener("click", () => {
+        state.activeGenre = genre;
+        updateGenreChipStates();
+        renderGrid();
+      });
+      els.genreChips.appendChild(btn);
+    });
+
+    // السنوات
+    const years = Array.from(
+      new Set(state.rawSeries.map((s) => s.year).filter(Boolean))
+    ).sort((a, b) => b - a);
+
+    els.yearFilter.innerHTML = "";
+    const allOpt = createEl("option", "", "كل السنوات");
+    allOpt.value = "all";
+    els.yearFilter.appendChild(allOpt);
+    years.forEach((year) => {
+      const opt = createEl("option", "", String(year));
+      opt.value = String(year);
+      els.yearFilter.appendChild(opt);
+    });
+    els.yearFilter.value = state.activeYear;
+  }
+
+  function updateGenreChipStates() {
+    els.genreChips.querySelectorAll(".genre-chip").forEach((chip) => {
+      const isActive = chip.textContent === state.activeGenre;
+      chip.classList.toggle("active", isActive);
+      chip.setAttribute("aria-pressed", String(isActive));
+    });
+  }
+
+  function getFilteredAndSortedSeries() {
+    const query = normalizeArabic(state.searchQuery);
+
+    const filtered = state.series.filter((item) => {
+      if (state.activeGenre !== "الكل" && !item.genres.includes(state.activeGenre)) {
+        return false;
+      }
+      if (state.activeYear !== "all" && String(item.year) !== state.activeYear) {
+        return false;
+      }
+      if (!query) return true;
+
+      const haystack = normalizeArabic(
+        [
+          item.title,
+          item.original_title,
+          item.year,
+          item.country,
+          ...(item.displayCast || []),
+          ...item.genres,
+        ].join(" ")
+      );
+      return haystack.includes(query);
+    });
+
+    return filtered.sort((a, b) => {
+      switch (state.sortBy) {
+        case "rating-asc":
+          return (a.rating || 0) - (b.rating || 0);
+        case "year-desc":
+          return (b.year || 0) - (a.year || 0) || (b.rating || 0) - (a.rating || 0);
+        case "year-asc":
+          return (a.year || 0) - (b.year || 0) || (b.rating || 0) - (a.rating || 0);
+        case "rating-desc":
+        default:
+          return (b.rating || 0) - (a.rating || 0) || (b.year || 0) - (a.year || 0);
+      }
+    });
+  }
+
+  /* -------------------- العرض -------------------- */
+
+  function updateHeaderStats() {
+    els.statTotal.textContent = String(state.series.length);
+    const rated = state.series.filter((s) => s.rating > 0);
+    if (rated.length) {
+      const avg = rated.reduce((sum, s) => sum + s.rating, 0) / rated.length;
+      els.statAvg.textContent = avg.toFixed(1);
+    } else {
+      els.statAvg.textContent = "—";
+    }
+
+    const formatted = formatDateArabic(state.lastUpdated);
+    els.lastUpdated.textContent = formatted ? `آخر تحديث للبيانات: ${formatted}` : "";
+  }
+
+  function renderAll() {
+    updateHeaderStats();
+    renderGrid();
+  }
+
+  function renderGrid() {
+    const list = getFilteredAndSortedSeries();
+    els.seriesGrid.innerHTML = "";
+
+    els.resultsCount.textContent =
+      list.length === state.series.length
+        ? `عرض ${list.length} مسلسل`
+        : `عرض ${list.length} من أصل ${state.series.length} مسلسل`;
+
+    if (list.length === 0) {
+      els.emptyState.hidden = false;
+      return;
+    }
+    els.emptyState.hidden = true;
+
+    const fragment = document.createDocumentFragment();
+    list.forEach((item) => {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "series-card";
+      card.setAttribute("aria-label", `عرض تفاصيل مسلسل ${item.title}`);
+      card.addEventListener("click", () => openDetailModal(item.id, card));
+
+      const frame = createEl("div", "poster-frame");
+      frame.appendChild(buildPosterMedia(item));
+
+      const ratingBadge = createEl("span", "rating-badge");
+      ratingBadge.append(createStarIcon(13), createEl("span", "", formatRating(item.rating)));
+      frame.appendChild(ratingBadge);
+
+      if (item.tmdb?.posterUrl && state.tmdb.enabled) {
+        frame.appendChild(createEl("span", "source-badge-corner", "TMDB"));
+      }
+
+      const body = createEl("div", "card-body");
+      body.appendChild(createEl("h2", "card-title", item.title));
+
+      const meta = createEl("div", "card-meta");
+      const metaBits = [
+        item.year,
+        item.country,
+        item.displayEpisodes ? `${item.displayEpisodes} حلقة` : null,
+      ].filter(Boolean);
+      meta.textContent = metaBits.join(" • ");
+      body.appendChild(meta);
+
+      if (item.genres.length) {
+        const genresEl = createEl("div", "card-genres");
+        item.genres.slice(0, 3).forEach((g) => {
+          genresEl.appendChild(createEl("span", "mini-tag", g));
+        });
+        body.appendChild(genresEl);
+      }
+
+      if (item.displayCast?.length) {
+        body.appendChild(createEl("p", "card-cast", item.displayCast.slice(0, 3).join("، ")));
+      }
+
+      card.append(frame, body);
+      fragment.appendChild(card);
+    });
+
+    els.seriesGrid.appendChild(fragment);
+  }
+
+  /* -------------------- النوافذ المنبثقة -------------------- */
+
+  function openModal(modalEl, triggerEl) {
+    state.lastFocusedEl = triggerEl || document.activeElement;
+    modalEl.hidden = false;
+    document.body.style.overflow = "hidden";
+    const closeBtn = modalEl.querySelector(".modal-close");
+    if (closeBtn) closeBtn.focus();
+  }
+
+  function closeModal(modalEl) {
+    modalEl.hidden = true;
+    if (els.detailModal.hidden && els.tmdbModal.hidden) {
+      document.body.style.overflow = "";
+    }
+    if (modalEl === els.detailModal) {
+      state.selectedId = null;
+    }
+    if (state.lastFocusedEl && typeof state.lastFocusedEl.focus === "function") {
+      state.lastFocusedEl.focus();
+    }
+  }
+
+  function renderModalContent(item) {
+    els.modalPoster.innerHTML = "";
+    els.modalPoster.appendChild(buildPosterMedia(item));
+
+    els.modalTitle.textContent = item.title;
+    if (item.original_title && item.original_title !== item.title) {
+      els.modalOriginalTitle.textContent = item.original_title;
+      els.modalOriginalTitle.hidden = false;
+    } else {
+      els.modalOriginalTitle.hidden = true;
+    }
+
+    // البيانات الأساسية
+    els.modalMetaRow.innerHTML = "";
+    const metaItems = [
+      item.year ? `سنة الإنتاج: ${item.year}` : null,
+      item.country ? `الدولة: ${item.country}` : null,
+      item.displayEpisodes ? `عدد الحلقات: ${item.displayEpisodes}` : null,
+    ].filter(Boolean);
+    metaItems.forEach((txt) => els.modalMetaRow.appendChild(createEl("span", "", txt)));
+
+    // التقييمات مع توضيح المصدر
+    els.modalRatingsBox.innerHTML = "";
+    if (item.rating > 0) {
+      const pill = createEl("div", "rating-pill");
+      pill.appendChild(createStarIcon(16));
+      const score = createEl("span", "score", formatRating(item.rating));
+      score.appendChild(createEl("small", "", " / 10"));
+      pill.append(score, createEl("span", "source-label", item.rating_source || "ElCinema"));
+      els.modalRatingsBox.appendChild(pill);
+    }
+
+    if (item.tmdb?.rating > 0 && state.tmdb.enabled && item.rating_source !== "TMDB") {
+      const tmdbPill = createEl("div", "rating-pill");
+      tmdbPill.appendChild(createStarIcon(16));
+      const score = createEl("span", "score", formatRating(item.tmdb.rating));
+      score.appendChild(createEl("small", "", " / 10"));
+      tmdbPill.append(score, createEl("span", "source-label", "TMDB"));
+      els.modalRatingsBox.appendChild(tmdbPill);
+    }
+
+    // التصنيفات
+    els.modalGenres.innerHTML = "";
+    item.genres.forEach((g) => els.modalGenres.appendChild(createEl("span", "mini-tag", g)));
+
+    // القصة
+    els.modalSynopsis.textContent =
+      item.displaySynopsis || "لا تتوفر نبذة عن القصة حالياً. يمكنك تفعيل TMDB لاستكمالها تلقائياً.";
+
+    // الأبطال
+    els.modalCast.innerHTML = "";
+    if (item.displayCast?.length) {
+      item.displayCast.forEach((actor) => {
+        els.modalCast.appendChild(createEl("span", "cast-chip", actor));
+      });
+    } else {
+      els.modalCast.appendChild(createEl("span", "detail-synopsis", "غير متوفر حالياً."));
+    }
+
+    // الروابط السريعة
+    const searchPhrase = `مسلسل ${item.title}${item.year ? ` ${item.year}` : ""}`;
+    els.btnElcinema.href =
+      item.elcinema_url ||
+      `https://elcinema.com/index/search/?q=${encodeURIComponent(item.title)}`;
+    els.btnYoutube.href = `https://www.youtube.com/results?search_query=${encodeURIComponent(
+      searchPhrase
+    )}`;
+    els.btnGoogle.href = `https://www.google.com/search?q=${encodeURIComponent(searchPhrase)}`;
+  }
+
+  function openDetailModal(id, triggerEl) {
+    const item = state.series.find((s) => s.id === id);
+    if (!item) return;
+    state.selectedId = id;
+    renderModalContent(item);
+    openModal(els.detailModal, triggerEl);
+  }
+
+  function openTmdbModal() {
+    els.tmdbEnabled.checked = state.tmdb.enabled;
+    els.tmdbApiKey.value = state.tmdb.apiKey;
+    els.tmdbLanguage.value = state.tmdb.language;
+    setSettingsFeedback("");
+    openModal(els.tmdbModal, els.openTmdbBtn);
+  }
+
+  /* -------------------- ربط الأحداث -------------------- */
+
+  function bindEvents() {
+    els.searchInput.addEventListener("input", () => {
+      state.searchQuery = els.searchInput.value;
+      els.clearSearchBtn.hidden = !state.searchQuery;
+      renderGrid();
+    });
+
+    els.clearSearchBtn.addEventListener("click", () => {
+      state.searchQuery = "";
+      els.searchInput.value = "";
+      els.clearSearchBtn.hidden = true;
+      els.searchInput.focus();
+      renderGrid();
+    });
+
+    els.yearFilter.addEventListener("change", () => {
+      state.activeYear = els.yearFilter.value;
+      renderGrid();
+    });
+
+    els.sortSelect.addEventListener("change", () => {
+      state.sortBy = els.sortSelect.value;
+      renderGrid();
+    });
+
+    els.resetFiltersBtn.addEventListener("click", () => {
+      state.searchQuery = "";
+      state.activeGenre = "الكل";
+      state.activeYear = "all";
+      state.sortBy = "rating-desc";
+      els.searchInput.value = "";
+      els.clearSearchBtn.hidden = true;
+      els.yearFilter.value = "all";
+      els.sortSelect.value = "rating-desc";
+      updateGenreChipStates();
+      renderGrid();
+    });
+
+    els.retryBtn.addEventListener("click", loadData);
+    els.dismissBannerBtn.addEventListener("click", hideBanner);
+    els.openTmdbBtn.addEventListener("click", openTmdbModal);
+
+    // إغلاق النوافذ بالزر أو بالضغط على الخلفية
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const modal = document.getElementById(btn.getAttribute("data-close-modal"));
+        if (modal) closeModal(modal);
+      });
+    });
+
+    [els.detailModal, els.tmdbModal].forEach((modal) => {
+      modal.addEventListener("click", (e) => {
+        if (e.target === modal) closeModal(modal);
+      });
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (!els.tmdbModal.hidden) closeModal(els.tmdbModal);
+        else if (!els.detailModal.hidden) closeModal(els.detailModal);
+      }
+    });
+
+    // إظهار / إخفاء API Key
+    els.toggleKeyVisibility.addEventListener("click", () => {
+      const isPassword = els.tmdbApiKey.type === "password";
+      els.tmdbApiKey.type = isPassword ? "text" : "password";
+      els.toggleKeyVisibility.textContent = isPassword ? "إخفاء" : "إظهار";
+    });
+
+    // اختبار المفتاح
+    els.testTmdbBtn.addEventListener("click", async () => {
+      const key = els.tmdbApiKey.value.trim();
+      if (!key) {
+        setSettingsFeedback("يرجى إدخال مفتاح TMDB API Key أولاً.", "error");
+        return;
+      }
+      setSettingsFeedback("جارٍ التحقق من المفتاح...");
+      try {
+        await tmdbFetch("/configuration", {}, key);
+        setSettingsFeedback("المفتاح صحيح ومتصل بنجاح بـ TMDB API.", "success");
+      } catch (err) {
+        setSettingsFeedback(
+          err?.status === 401
+            ? "المفتاح غير صالح (خطأ 401). تأكد من نسخ مفتاح v3 API Key الصحيح."
+            : "تعذّر الاتصال بـ TMDB حالياً. تحقق من اتصالك بالإنترنت.",
+          "error"
+        );
+      }
+    });
+
+    // مسح الكاش
+    els.clearTmdbCacheBtn.addEventListener("click", () => {
+      clearTmdbCache();
+      applyCachedTmdbToSeries();
+      renderAll();
+      setSettingsFeedback("تم مسح الذاكرة المؤقتة لبيانات TMDB.", "success");
+    });
+
+    // حفظ إعدادات TMDB
+    els.tmdbForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const enabled = els.tmdbEnabled.checked;
+      const apiKey = els.tmdbApiKey.value.trim();
+      const language = els.tmdbLanguage.value;
+
+      if (enabled && !apiKey) {
+        setSettingsFeedback("لتفعيل TMDB يجب إدخال API Key صحيح أولاً.", "error");
+        return;
+      }
+
+      saveTmdbSettings({ enabled, apiKey, language });
+      applyCachedTmdbToSeries();
+      renderAll();
+      closeModal(els.tmdbModal);
+
+      if (enabled && apiKey) {
+        enrichWithTmdb();
+      } else {
+        hideBanner();
+      }
+    });
+  }
+
+  function init() {
+    updateTmdbStatusUI();
+    bindEvents();
+    loadData();
+  }
+
+  init();
+})();

@@ -1001,6 +1001,9 @@
     els.btnElcinema.href =
       item.elcinema_url ||
       `https://elcinema.com/index/search/?q=${encodeURIComponent(item.title)}`;
+    els.btnElcinema.textContent = item.elcinema_url
+      ? "صفحة المسلسل على ElCinema"
+      : "بحث في ElCinema";
     els.btnYoutube.href = `https://www.youtube.com/results?search_query=${encodeURIComponent(
       searchPhrase
     )}`;

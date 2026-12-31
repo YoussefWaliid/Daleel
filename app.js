@@ -5,7 +5,7 @@
   const STORAGE_KEYS = {
     settings: "daleel_tmdb_settings_v1",
     cache: "daleel_tmdb_cache_v1",
-    discoverCache: "daleel_tmdb_discover_v1",
+    discoverCache: "daleel_tmdb_discover_v2",
   };
   const TMDB_API_BASE = "https://api.themoviedb.org/3";
   const TMDB_IMG_BASE = "https://image.tmdb.org/t/p/w500";
@@ -674,13 +674,13 @@
     }
   }
 
-  async function fetchDiscoverPage(page) {
+  async function fetchDiscoverPage(page, sortBy = "popularity.desc", extra = {}) {
     return tmdbFetch("/discover/tv", {
       language: state.tmdb.language,
       with_origin_country: "EG|SY|LB|SA|KW|AE|JO|MA|TN|IQ",
-      sort_by: "popularity.desc",
-      "vote_count.gte": 3,
+      sort_by: sortBy,
       page,
+      ...extra,
     });
   }
 
@@ -721,12 +721,19 @@
     updateLoadMoreUI();
 
     try {
-      // إذا لم نبدأ بعد، نجلب الصفحة الأولى أولاً لمعرفة إجمالي الصفحات وعرض نتائج فورية
+      // عند أول تحميل نجلب أيضاً أحدث مسلسلات 2025 و2026 التي قد يكون عدد تقييماتها قليلاً
       if (state.tmdbDiscover.page === 0) {
-        const firstData = await fetchDiscoverPage(1);
+        const todayIso = new Date().toISOString().slice(0, 10);
+        const [firstData, recent1, recent2] = await Promise.all([
+          fetchDiscoverPage(1),
+          fetchDiscoverPage(1, "first_air_date.desc", { "first_air_date.lte": todayIso }).catch(() => null),
+          fetchDiscoverPage(2, "first_air_date.desc", { "first_air_date.lte": todayIso }).catch(() => null),
+        ]);
         state.tmdbDiscover.page = 1;
         state.tmdbDiscover.totalPages = Math.min(Number(firstData?.total_pages) || 1, 500);
         appendDiscoveredResults(Array.isArray(firstData?.results) ? firstData.results : []);
+        if (recent1?.results) appendDiscoveredResults(recent1.results);
+        if (recent2?.results) appendDiscoveredResults(recent2.results);
         applyCachedTmdbToSeries();
         populateFilters();
         renderAll();

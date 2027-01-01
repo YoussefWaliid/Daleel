@@ -38,6 +38,7 @@ It runs both as a zero-build static site on **GitHub Pages** and via a lightweig
   - Fetches high-resolution posters, Arabic overviews, episode counts, cast credits, and ratings directly from the browser.
   - Discovers additional Egyptian & Arab series with local caching (`localStorage`) and batch pagination.
   - Your TMDB API key stays **strictly in your browser** and is never committed or sent to any other server.
+- **Installable PWA**: Includes a Web App Manifest, Service Worker with offline support, PNG/maskable/Apple icons, an in-app install button (plus iOS Safari instructions), and an offline indicator.
 - **Automated Data Updates**: Includes a Python scraper (`scripts/fetch_elcinema.py`) wired to a daily **GitHub Actions** workflow to refresh `data.json` automatically.
 
 ---
@@ -56,8 +57,9 @@ Daleel/
 ├── index.html                          # Main Arabic RTL interface and modals
 ├── style.css                           # Dark cinema theme, layout, and responsive rules
 ├── app.js                              # Search, filtering, sorting, spotlight, and TMDB integration
-├── data.json                           # Local series dataset (seeded with 12 series)
-├── server.js                           # Lightweight Express server for local/container hosting
+├── data.json                           # Local catalog (678 Egyptian & Arab series with posters & ratings)
+├── server.js                           # Express server with validated /api/tmdb/* proxy routes
+├── .env.example                        # Placeholder for optional server-side TMDB_API_KEY
 ├── package.json                        # Node.js scripts and Express dependency
 ├── scripts/
 │   └── fetch_elcinema.py               # Python scraper to refresh data.json from ElCinema
@@ -100,12 +102,12 @@ Open `http://localhost:3000` in your browser.
 
 ## Optional: TMDB API Setup
 
-1. Create a free account at [themoviedb.org](https://www.themoviedb.org/signup).
-2. Navigate to **Settings → API** and generate a **Developer API Key (v3)**.
-3. Inside **Daleel**, click **إعدادات TMDB** in the top bar.
-4. Enable **تفعيل الدمج مع TMDB**, paste your v3 key, pick your preferred Arabic locale (`ar-EG`, `ar-SA`, or `ar`), and click **حفظ وتحديث العرض**.
+The catalog already includes **678 series** (428 Egyptian, 250 Arab) with posters and ratings in `data.json`.
 
-> Your TMDB key is stored solely in your browser's `localStorage` and is never uploaded to the repository.
+To fetch cast details, episode counts, and additional live pages directly from TMDB:
+
+- **Server-side (Recommended for Node.js hosting)**: Set the `TMDB_API_KEY` environment variable (see `.env.example`). `server.js` automatically proxies `/api/tmdb/*` requests so the key stays off the browser.
+- **Browser-side (For static GitHub Pages)**: Open **إعدادات TMDB** inside Daleel, enable TMDB integration, paste your v3 key, choose your preferred Arabic locale (`ar-EG`, `ar-SA`, or `ar`), and save. The key is stored only in your browser's `localStorage`.
 
 ---
 

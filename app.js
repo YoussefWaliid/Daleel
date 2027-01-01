@@ -14,6 +14,7 @@
   const AUTO_LOAD_PAGES = 20; // جلب حتى 20 صفحة (~400 مسلسل) تلقائياً
   const MANUAL_BATCH_PAGES = 5; // عند الضغط لاحقاً يجلب 5 صفحات دفعة واحدة
   const DISCOVER_CONCURRENCY = 4; // عدد الصفحات المتوازية في كل دفعة
+  const DISPLAY_BATCH_SIZE = 48; // عدد البطاقات المعروضة في كل دفعة لسرعة التصفح
 
   // ألوان سينمائية متناسقة للخلفيات البديلة عندما لا يتوفر بوستر
   const POSTER_PALETTES = [
@@ -63,8 +64,10 @@
     activeYear: "all",
     sortBy: "rating-desc",
     searchQuery: "",
+    visibleCount: DISPLAY_BATCH_SIZE,
     selectedId: null,
     lastFocusedEl: null,
+    serverTmdbConfigured: false,
     tmdb: loadTmdbSettings(),
     tmdbCache: loadTmdbCache(),
     enrichmentRunId: 0,
@@ -81,7 +84,6 @@
     statAvg: document.getElementById("statAvg"),
     openTmdbBtn: document.getElementById("openTmdbBtn"),
     tmdbBtnLabel: document.getElementById("tmdbBtnLabel"),
-    spotlightSection: document.getElementById("spotlightSection"),
 
     searchInput: document.getElementById("searchInput"),
     clearSearchBtn: document.getElementById("clearSearchBtn"),
@@ -129,6 +131,9 @@
     testTmdbBtn: document.getElementById("testTmdbBtn"),
     clearTmdbCacheBtn: document.getElementById("clearTmdbCacheBtn"),
     tmdbFeedback: document.getElementById("tmdbFeedback"),
+    installAppBtn: document.getElementById("installAppBtn"),
+    offlineBanner: document.getElementById("offlineBanner"),
+    iosInstallModal: document.getElementById("iosInstallModal"),
   };
 
   /* -------------------- أدوات مساعدة -------------------- */
@@ -271,6 +276,7 @@
       const raw = localStorage.getItem(STORAGE_KEYS.settings);
       if (!raw) return defaults;
       const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return defaults;
       return {
         enabled: Boolean(parsed.enabled),
         apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey.trim() : "",
@@ -298,7 +304,9 @@
   function loadTmdbCache() {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.cache);
-      return raw ? JSON.parse(raw) : {};
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     } catch {
       return {};
     }
@@ -321,15 +329,21 @@
     }
   }
 
+  function hasActiveTmdb() {
+    return state.serverTmdbConfigured || (state.tmdb.enabled && Boolean(state.tmdb.apiKey));
+  }
+
   function updateTmdbStatusUI() {
-    const active = state.tmdb.enabled && Boolean(state.tmdb.apiKey);
+    const active = hasActiveTmdb();
     els.openTmdbBtn.classList.toggle("is-active", active);
     if (els.tmdbBtnLabel) {
       els.tmdbBtnLabel.textContent = active ? "TMDB مفعّل" : "إعدادات TMDB";
     }
-    els.openTmdbBtn.title = active
-      ? "الربط مع TMDB مفعّل"
-      : "انقر لضبط أو تفعيل الربط مع TMDB API";
+    els.openTmdbBtn.title = state.serverTmdbConfigured
+      ? "مفتاح TMDB مفعّل تلقائياً على الخادم"
+      : active
+        ? "الربط مع TMDB مفعّل"
+        : "انقر لضبط أو تفعيل الربط مع TMDB API";
   }
 
   /* -------------------- تحميل ودمج البيانات -------------------- */
@@ -338,38 +352,47 @@
     const list = Array.isArray(payload) ? payload : payload?.series;
     if (!Array.isArray(list)) return [];
 
-    return list.map((item, idx) => ({
-      id: item.id || `series-${idx + 1}`,
-      title: String(item.title || "بدون عنوان").trim(),
-      original_title: item.original_title ? String(item.original_title).trim() : "",
-      year: Number(item.year) || null,
-      country: item.country ? String(item.country).trim() : "",
-      rating: Number.isFinite(Number(item.rating)) ? Number(item.rating) : 0,
-      rating_source: item.rating_source || "ElCinema",
-      votes: Number(item.votes) || 0,
-      genres: Array.isArray(item.genres) ? item.genres.filter(Boolean) : [],
-      episodes: Number(item.episodes) || null,
-      synopsis: item.synopsis ? String(item.synopsis).trim() : "",
-      cast: Array.isArray(item.cast) ? item.cast.filter(Boolean) : [],
-      poster: item.poster ? String(item.poster).trim() : "",
-      elcinema_url: item.elcinema_url ? String(item.elcinema_url).trim() : "",
-      tmdb: null,
-      displayPoster: item.poster ? String(item.poster).trim() : "",
-      displaySynopsis: item.synopsis ? String(item.synopsis).trim() : "",
-      displayCast: Array.isArray(item.cast) ? item.cast.filter(Boolean) : [],
-      displayEpisodes: Number(item.episodes) || null,
-    }));
+    return list.map((item, idx) => {
+      const tmdbId = Number(item.tmdb_id || item.tmdb?.tmdbId) || null;
+      return {
+        id: item.id || `series-${idx + 1}`,
+        title: String(item.title || "بدون عنوان").trim(),
+        original_title: item.original_title ? String(item.original_title).trim() : "",
+        year: Number(item.year) || null,
+        country: item.country ? String(item.country).trim() : "",
+        rating: Number.isFinite(Number(item.rating)) ? Number(item.rating) : 0,
+        rating_source: item.rating_source || "ElCinema",
+        votes: Number(item.votes) || 0,
+        genres: Array.isArray(item.genres) ? item.genres.filter(Boolean) : [],
+        episodes: Number(item.episodes) || null,
+        synopsis: item.synopsis ? String(item.synopsis).trim() : "",
+        cast: Array.isArray(item.cast) ? item.cast.filter(Boolean) : [],
+        poster: item.poster ? String(item.poster).trim() : "",
+        elcinema_url: item.elcinema_url ? String(item.elcinema_url).trim() : "",
+        tmdb: tmdbId
+          ? {
+              tmdbId,
+              posterUrl: item.poster ? String(item.poster).trim() : "",
+              overview: item.synopsis ? String(item.synopsis).trim() : "",
+              rating: Number.isFinite(Number(item.rating)) ? Number(item.rating) : 0,
+              voteCount: Number(item.votes) || 0,
+              episodes: Number(item.episodes) || null,
+              cast: Array.isArray(item.cast) ? item.cast.filter(Boolean) : [],
+              detailsLoaded: Array.isArray(item.cast) && item.cast.length > 0,
+            }
+          : null,
+        displayPoster: item.poster ? String(item.poster).trim() : "",
+        displaySynopsis: item.synopsis ? String(item.synopsis).trim() : "",
+        displayCast: Array.isArray(item.cast) ? item.cast.filter(Boolean) : [],
+        displayEpisodes: Number(item.episodes) || null,
+      };
+    });
   }
 
   function applyCachedTmdbToSeries() {
     const baseMerged = state.rawSeries.map((base) => {
       const clone = { ...base };
-      if (!state.tmdb.enabled || !state.tmdb.apiKey) {
-        clone.tmdb = null;
-        clone.displayPoster = base.poster;
-        clone.displaySynopsis = base.synopsis;
-        clone.displayCast = base.cast;
-        clone.displayEpisodes = base.episodes;
+      if (!hasActiveTmdb()) {
         return clone;
       }
 
@@ -381,7 +404,7 @@
       return clone;
     });
 
-    if (!state.tmdb.enabled || !state.tmdb.apiKey || !state.discoveredSeries.length) {
+    if (!hasActiveTmdb() || !state.discoveredSeries.length) {
       state.series = baseMerged;
       return;
     }
@@ -426,11 +449,32 @@
     return merged;
   }
 
+  async function probeServerTmdb() {
+    try {
+      const res = await fetch("/api/tmdb/status", { cache: "no-store" });
+      if (!res.ok) return false;
+      const data = await res.json();
+      state.serverTmdbConfigured = Boolean(data?.configured);
+      updateTmdbStatusUI();
+      return state.serverTmdbConfigured;
+    } catch {
+      return false;
+    }
+  }
+
   async function loadData() {
     els.errorState.hidden = true;
     els.resultsCount.textContent = "جارٍ تحميل المسلسلات...";
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 10000) : null;
     try {
-      const response = await fetch(`${DATA_URL}?t=${Date.now()}`);
+      const [response] = await Promise.all([
+        fetch(`${DATA_URL}?t=${Date.now()}`, {
+          cache: "no-store",
+          signal: controller ? controller.signal : undefined,
+        }),
+        probeServerTmdb(),
+      ]);
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
@@ -443,10 +487,10 @@
       updateHeaderStats();
       renderAll();
 
-      if (state.tmdb.enabled && state.tmdb.apiKey) {
-        enrichWithTmdb();
-        if (state.tmdbDiscover.page === 0) {
-          discoverMoreFromTmdb();
+      if (hasActiveTmdb()) {
+        // فقط المسلسلات التي لا تحتوي بوستر بعد تُجلب فوراً عند التحميل
+        if (state.rawSeries.some((s) => !s.displayPoster)) {
+          enrichWithTmdb();
         }
       }
     } catch (err) {
@@ -457,6 +501,8 @@
       els.resultsCount.textContent = "";
       els.errorMessage.textContent =
         "تأكد من وجود ملف data.json بجانب index.html، وأن الموقع يعمل عبر خادم محلي أو GitHub Pages.";
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   }
 
@@ -464,6 +510,33 @@
 
   async function tmdbFetch(path, params = {}, apiKeyOverride = null) {
     const key = apiKeyOverride ?? state.tmdb.apiKey;
+
+    // استخدام بروكسي الخادم عندما يكون TMDB_API_KEY مضبوطاً على السيرفر
+    if (!apiKeyOverride && state.serverTmdbConfigured) {
+      let proxyPath = null;
+      if (path === "/configuration") proxyPath = "/api/tmdb/configuration";
+      else if (path === "/discover/tv") proxyPath = "/api/tmdb/discover";
+      else if (path === "/search/tv") proxyPath = "/api/tmdb/search";
+      else if (/^\/tv\/\d+$/.test(path)) proxyPath = `/api/tmdb${path}`;
+
+      if (proxyPath) {
+        const proxyUrl = new URL(proxyPath, window.location.origin);
+        Object.entries(params).forEach(([k, v]) => {
+          if (k === "append_to_response") return;
+          if (v !== undefined && v !== null && v !== "") {
+            proxyUrl.searchParams.set(k, String(v));
+          }
+        });
+        const res = await fetch(proxyUrl.toString());
+        if (!res.ok) {
+          const err = new Error(`TMDB HTTP ${res.status}`);
+          err.status = res.status;
+          throw err;
+        }
+        return res.json();
+      }
+    }
+
     const url = new URL(`${TMDB_API_BASE}${path}`);
     url.searchParams.set("api_key", key);
     Object.entries(params).forEach(([k, v]) => {
@@ -704,7 +777,7 @@
   }
 
   async function discoverMoreFromTmdb(pagesToFetch = AUTO_LOAD_PAGES, useCache = false) {
-    if (!state.tmdb.enabled || !state.tmdb.apiKey) return;
+    if (!hasActiveTmdb()) return;
     if (state.tmdbDiscover.loading) return;
 
     // تحميل فوري من الكاش عند بدء الصفحة إذا كان متاحاً وحديثاً
@@ -796,9 +869,10 @@
     }
   }
 
+    // جلب تفاصيل البطولة والحلقات لأي عمل يحمل tmdbId
   async function ensureDiscoveredDetails(item) {
-    if (!state.tmdb.enabled || !state.tmdb.apiKey) return;
-    if (!item?.id?.startsWith("tmdb-") || !item.tmdb?.tmdbId || item.tmdb.detailsLoaded) return;
+    if (!hasActiveTmdb()) return;
+    if (!item?.tmdb?.tmdbId || item.tmdb.detailsLoaded) return;
 
     try {
       const details = await tmdbFetch(`/tv/${item.tmdb.tmdbId}`, {
@@ -814,56 +888,60 @@
       item.tmdb.detailsLoaded = true;
       item.tmdb.cast = castNames;
       item.tmdb.episodes = episodes;
-      item.cast = castNames;
-      item.displayCast = castNames;
-      item.episodes = episodes;
-      item.displayEpisodes = episodes;
-      if (overview) {
+      if (!item.cast?.length) item.cast = castNames;
+      if (!item.displayCast?.length) item.displayCast = castNames;
+      if (!item.episodes) item.episodes = episodes;
+      if (!item.displayEpisodes) item.displayEpisodes = episodes;
+      if (!item.displaySynopsis && overview) {
         item.synopsis = overview;
         item.displaySynopsis = overview;
       }
 
-      saveDiscoverCache();
+      if (item.id.startsWith("tmdb-")) {
+        saveDiscoverCache();
+      }
 
       if (state.selectedId === item.id && !els.detailModal.hidden) {
         renderModalContent(item);
       }
-      renderGrid();
     } catch (err) {
       console.warn(`Failed to fetch TMDB details for ${item.title}:`, err);
     }
   }
 
   function updateLoadMoreUI() {
-    const active = state.tmdb.enabled && Boolean(state.tmdb.apiKey);
     if (!els.loadMoreWrap) return;
-    if (!active) {
+    const totalFiltered = getFilteredAndSortedSeries().length;
+    const hasMoreLocal = totalFiltered > state.visibleCount;
+    const canDiscoverMore =
+      hasActiveTmdb() &&
+      (state.tmdbDiscover.page === 0 || state.tmdbDiscover.page < state.tmdbDiscover.totalPages);
+
+    if (!hasMoreLocal && !canDiscoverMore && !state.tmdbDiscover.loading) {
       els.loadMoreWrap.hidden = true;
       return;
     }
 
-    const hasMore =
-      state.tmdbDiscover.page === 0 ||
-      state.tmdbDiscover.page < state.tmdbDiscover.totalPages;
-
     els.loadMoreWrap.hidden = false;
-    els.loadMoreBtn.disabled = state.tmdbDiscover.loading || !hasMore;
+    els.loadMoreBtn.disabled = state.tmdbDiscover.loading;
 
-    if (state.tmdbDiscover.loading) {
-      els.loadMoreBtn.textContent = `جارٍ جلب المسلسلات تلقائياً... (صفحة ${state.tmdbDiscover.page})`;
-    } else if (!hasMore) {
-      els.loadMoreBtn.textContent = "تم تحميل جميع المسلسلات المتاحة من TMDB";
-    } else {
-      els.loadMoreBtn.textContent = `تحميل دفعة إضافية من TMDB (${MANUAL_BATCH_PAGES} صفحات)`;
+    if (hasMoreLocal) {
+      const remaining = totalFiltered - state.visibleCount;
+      els.loadMoreBtn.textContent = `عرض المزيد من المسلسلات (${Math.min(DISPLAY_BATCH_SIZE, remaining)} من ${remaining} متبقٍ)`;
+      els.loadMoreHint.textContent = `يتم عرض ${state.visibleCount} من أصل ${totalFiltered} مسلسل مطابق للبحث والفلاتر.`;
+      return;
     }
 
-    const extraCount = Math.max(0, state.series.length - state.rawSeries.length);
+    if (state.tmdbDiscover.loading) {
+      els.loadMoreBtn.textContent = `جارٍ جلب المزيد من TMDB... (صفحة ${state.tmdbDiscover.page})`;
+    } else {
+      els.loadMoreBtn.textContent = `تحميل مسلسلات إضافية من TMDB (${MANUAL_BATCH_PAGES} صفحات)`;
+    }
+
     if (state.tmdbDiscover.failed) {
       els.loadMoreHint.textContent = "تعذّر جلب المزيد حالياً. اضغط لإعادة المحاولة.";
-    } else if (extraCount > 0) {
-      els.loadMoreHint.textContent = `تم إضافة ${extraCount} مسلسل عربي ومصري من TMDB (${state.tmdbDiscover.page} / ${state.tmdbDiscover.totalPages} صفحة).`;
     } else {
-      els.loadMoreHint.textContent = "يجلب مسلسلات مصرية وعربية إضافية مباشرة من TMDB.";
+      els.loadMoreHint.textContent = `إجمالي المسلسلات في الدليل الآن: ${state.series.length} مسلسل.`;
     }
   }
 
@@ -888,6 +966,7 @@
       btn.setAttribute("aria-pressed", String(genre === state.activeGenre));
       btn.addEventListener("click", () => {
         state.activeGenre = genre;
+        state.visibleCount = DISPLAY_BATCH_SIZE;
         updateGenreChipStates();
         renderGrid();
       });
@@ -1000,87 +1079,11 @@
     }
 
     const formatted = formatDateArabic(state.lastUpdated);
-    els.lastUpdated.textContent = formatted ? `آخر تحديث: ${formatted}` : "بيانات محلية";
-  }
-
-  function renderSpotlight() {
-    if (!els.spotlightSection) return;
-    const scoped = getOriginScopedSeries();
-    if (!scoped.length) {
-      els.spotlightSection.hidden = true;
-      els.spotlightSection.innerHTML = "";
-      return;
-    }
-
-    const featured = [...scoped].sort(
-      (a, b) => (b.rating || 0) - (a.rating || 0) || (b.votes || 0) - (a.votes || 0)
-    )[0];
-
-    els.spotlightSection.innerHTML = "";
-    const card = createEl("article", "spotlight-card");
-
-    const posterCol = createEl("div", "spotlight-poster");
-    posterCol.appendChild(buildPosterMedia(featured));
-
-    const body = createEl("div", "spotlight-body");
-    body.appendChild(createEl("span", "spotlight-kicker", "الأعلى تقييماً في هذه القائمة"));
-    body.appendChild(createEl("h2", "spotlight-title", featured.title));
-
-    const meta = createEl("div", "spotlight-meta tabular-nums");
-    if (featured.rating > 0) {
-      const ratingEl = createEl("span", "spotlight-rating");
-      ratingEl.append(createStarIcon(14), createEl("span", "", `${formatRating(featured.rating)} / 10`));
-      meta.appendChild(ratingEl);
-    }
-    const parts = [
-      featured.year,
-      featured.country,
-      featured.displayEpisodes ? `${featured.displayEpisodes} حلقة` : null,
-      featured.genres?.length ? featured.genres.slice(0, 3).join(" · ") : null,
-    ].filter(Boolean);
-    parts.forEach((part) => {
-      if (meta.childNodes.length) {
-        const sep = createEl("span", "", "·");
-        sep.setAttribute("aria-hidden", "true");
-        meta.appendChild(sep);
-      }
-      meta.appendChild(createEl("span", "", String(part)));
-    });
-    body.appendChild(meta);
-
-    if (featured.displaySynopsis) {
-      body.appendChild(createEl("p", "spotlight-synopsis", featured.displaySynopsis));
-    }
-
-    if (featured.displayCast?.length) {
-      body.appendChild(
-        createEl("p", "spotlight-cast", `بطولة: ${featured.displayCast.slice(0, 4).join(" · ")}`)
-      );
-    }
-
-    const actions = createEl("div", "spotlight-actions");
-    const detailBtn = createEl("button", "btn btn-primary", "عرض التفاصيل والتقييمات");
-    detailBtn.type = "button";
-    detailBtn.addEventListener("click", () => openDetailModal(featured.id, detailBtn));
-    actions.appendChild(detailBtn);
-
-    if (featured.elcinema_url) {
-      const extLink = createEl("a", "btn btn-secondary", "صفحة ElCinema");
-      extLink.href = featured.elcinema_url;
-      extLink.target = "_blank";
-      extLink.rel = "noopener noreferrer";
-      actions.appendChild(extLink);
-    }
-
-    body.appendChild(actions);
-    card.append(posterCol, body);
-    els.spotlightSection.appendChild(card);
-    els.spotlightSection.hidden = false;
+    els.lastUpdated.textContent = formatted ? `محدّث ${formatted}` : "بيانات محلية";
   }
 
   function renderAll() {
     updateHeaderStats();
-    renderSpotlight();
     renderGrid();
     updateLoadMoreUI();
   }
@@ -1097,19 +1100,22 @@
           ? "عربي"
           : "مصري وعربي";
 
+    const visibleList = list.slice(0, state.visibleCount);
+
     els.resultsCount.textContent =
       list.length === scoped.length
-        ? `عرض ${list.length} مسلسل · ${originLabel}`
-        : `عرض ${list.length} من أصل ${scoped.length} مسلسل · ${originLabel}`;
+        ? `عرض ${visibleList.length} من ${list.length} مسلسل · ${originLabel}`
+        : `عرض ${visibleList.length} من أصل ${list.length} نتيجة (${scoped.length} ${originLabel})`;
 
     if (list.length === 0) {
       els.emptyState.hidden = false;
+      updateLoadMoreUI();
       return;
     }
     els.emptyState.hidden = true;
 
     const fragment = document.createDocumentFragment();
-    list.forEach((item) => {
+    visibleList.forEach((item) => {
       const card = document.createElement("button");
       card.type = "button";
       card.className = "series-card";
@@ -1120,7 +1126,7 @@
       frame.appendChild(buildPosterMedia(item));
 
       const ratingBadge = createEl("span", "rating-badge");
-      ratingBadge.append(createStarIcon(12), createEl("span", "", formatRating(item.rating)));
+      ratingBadge.append(createStarIcon(11), createEl("span", "", formatRating(item.rating)));
       frame.appendChild(ratingBadge);
 
       const body = createEl("div", "card-body");
@@ -1128,20 +1134,16 @@
 
       const metaBits = [
         item.year,
-        item.country,
-        item.displayEpisodes ? `${item.displayEpisodes} حلقة` : null,
+        item.genres?.[0] || item.country,
       ].filter(Boolean);
       body.appendChild(createEl("p", "card-meta", metaBits.join(" · ")));
-
-      if (item.genres.length) {
-        body.appendChild(createEl("p", "card-genres", item.genres.slice(0, 3).join(" · ")));
-      }
 
       card.append(frame, body);
       fragment.appendChild(card);
     });
 
     els.seriesGrid.appendChild(fragment);
+    updateLoadMoreUI();
   }
 
   /* -------------------- النوافذ المنبثقة -------------------- */
@@ -1156,7 +1158,7 @@
 
   function closeModal(modalEl) {
     modalEl.hidden = true;
-    if (els.detailModal.hidden && els.tmdbModal.hidden) {
+    if (els.detailModal.hidden && els.tmdbModal.hidden && (!els.iosInstallModal || els.iosInstallModal.hidden)) {
       document.body.style.overflow = "";
     }
     if (modalEl === els.detailModal) {
@@ -1263,12 +1265,14 @@
   function bindEvents() {
     els.searchInput.addEventListener("input", () => {
       state.searchQuery = els.searchInput.value;
+      state.visibleCount = DISPLAY_BATCH_SIZE;
       els.clearSearchBtn.hidden = !state.searchQuery;
       renderGrid();
     });
 
     els.clearSearchBtn.addEventListener("click", () => {
       state.searchQuery = "";
+      state.visibleCount = DISPLAY_BATCH_SIZE;
       els.searchInput.value = "";
       els.clearSearchBtn.hidden = true;
       els.searchInput.focus();
@@ -1278,6 +1282,7 @@
     if (els.originFilter) {
       els.originFilter.addEventListener("change", () => {
         state.activeOrigin = els.originFilter.value;
+        state.visibleCount = DISPLAY_BATCH_SIZE;
         populateFilters();
         renderAll();
       });
@@ -1287,6 +1292,7 @@
       btn.addEventListener("click", () => {
         const nextOrigin = btn.getAttribute("data-origin") || "eg";
         state.activeOrigin = nextOrigin;
+        state.visibleCount = DISPLAY_BATCH_SIZE;
         if (els.originFilter) els.originFilter.value = nextOrigin;
         populateFilters();
         renderAll();
@@ -1295,11 +1301,13 @@
 
     els.yearFilter.addEventListener("change", () => {
       state.activeYear = els.yearFilter.value;
+      state.visibleCount = DISPLAY_BATCH_SIZE;
       renderGrid();
     });
 
     els.sortSelect.addEventListener("change", () => {
       state.sortBy = els.sortSelect.value;
+      state.visibleCount = DISPLAY_BATCH_SIZE;
       renderGrid();
     });
 
@@ -1309,6 +1317,7 @@
       state.activeGenre = "الكل";
       state.activeYear = "all";
       state.sortBy = "rating-desc";
+      state.visibleCount = DISPLAY_BATCH_SIZE;
       els.searchInput.value = "";
       els.clearSearchBtn.hidden = true;
       if (els.originFilter) els.originFilter.value = "eg";
@@ -1321,7 +1330,15 @@
     els.retryBtn.addEventListener("click", loadData);
     els.dismissBannerBtn.addEventListener("click", hideBanner);
     els.openTmdbBtn.addEventListener("click", openTmdbModal);
-    els.loadMoreBtn.addEventListener("click", () => discoverMoreFromTmdb(MANUAL_BATCH_PAGES, false));
+    els.loadMoreBtn.addEventListener("click", () => {
+      const totalFiltered = getFilteredAndSortedSeries().length;
+      if (totalFiltered > state.visibleCount) {
+        state.visibleCount += DISPLAY_BATCH_SIZE;
+        renderGrid();
+      } else {
+        discoverMoreFromTmdb(MANUAL_BATCH_PAGES, false);
+      }
+    });
 
     // إغلاق النوافذ بالزر أو بالضغط على الخلفية
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
@@ -1331,7 +1348,7 @@
       });
     });
 
-    [els.detailModal, els.tmdbModal].forEach((modal) => {
+    [els.detailModal, els.tmdbModal, els.iosInstallModal].filter(Boolean).forEach((modal) => {
       modal.addEventListener("click", (e) => {
         if (e.target === modal) closeModal(modal);
       });
@@ -1339,7 +1356,8 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        if (!els.tmdbModal.hidden) closeModal(els.tmdbModal);
+        if (els.iosInstallModal && !els.iosInstallModal.hidden) closeModal(els.iosInstallModal);
+        else if (!els.tmdbModal.hidden) closeModal(els.tmdbModal);
         else if (!els.detailModal.hidden) closeModal(els.detailModal);
       }
     });
@@ -1419,11 +1437,94 @@
     });
   }
 
-  function init() {
-    updateTmdbStatusUI();
-    bindEvents();
-    loadData();
+  /* -------------------- دعم التثبيت كتطبيق (PWA) -------------------- */
+
+  function setupPWA() {
+    if (typeof window === "undefined") return;
+
+    // تنبيه انقطاع الاتصال بالإنترنت
+    const updateOnlineState = () => {
+      if (els.offlineBanner) {
+        els.offlineBanner.hidden = navigator.onLine !== false;
+      }
+    };
+    window.addEventListener("online", updateOnlineState);
+    window.addEventListener("offline", updateOnlineState);
+    updateOnlineState();
+
+    // تسجيل Service Worker للتشغيل دون إنترنت والتثبيت
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js").catch((err) => {
+          console.warn("Service worker registration failed:", err);
+        });
+      });
+    }
+
+    if (!els.installAppBtn) return;
+
+    const isStandalone =
+      (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) ||
+      window.navigator?.standalone === true;
+    if (isStandalone) {
+      els.installAppBtn.hidden = true;
+      return;
+    }
+
+    const ua = String(window.navigator?.userAgent || "").toLowerCase();
+    const isIOS = /iphone|ipad|ipod/.test(ua);
+    let deferredPrompt = null;
+
+    if (isIOS && els.iosInstallModal) {
+      els.installAppBtn.hidden = false;
+    }
+
+    window.addEventListener("beforeinstallprompt", (event) => {
+      event.preventDefault();
+      deferredPrompt = event;
+      els.installAppBtn.hidden = false;
+    });
+
+    window.addEventListener("appinstalled", () => {
+      deferredPrompt = null;
+      els.installAppBtn.hidden = true;
+    });
+
+    els.installAppBtn.addEventListener("click", async () => {
+      if (deferredPrompt) {
+        await deferredPrompt.prompt();
+        const choice = await deferredPrompt.userChoice;
+        if (choice?.outcome === "accepted") {
+          els.installAppBtn.hidden = true;
+        }
+        deferredPrompt = null;
+        return;
+      }
+      if (isIOS && els.iosInstallModal) {
+        openModal(els.iosInstallModal, els.installAppBtn);
+      }
+    });
   }
 
-  init();
+  function init() {
+    try {
+      updateTmdbStatusUI();
+      bindEvents();
+      setupPWA();
+      loadData();
+    } catch (err) {
+      console.error("Daleel initialization error:", err);
+      if (els.resultsCount) els.resultsCount.textContent = "";
+      if (els.errorState) els.errorState.hidden = false;
+      if (els.errorMessage) {
+        els.errorMessage.textContent = "حدث خطأ أثناء تشغيل الصفحة. يرجى تحديث الصفحة أو مسح الكاش.";
+      }
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
 })();

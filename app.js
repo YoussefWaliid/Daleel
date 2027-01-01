@@ -6,7 +6,16 @@
     settings: "daleel_tmdb_settings_v1",
     cache: "daleel_tmdb_cache_v1",
     discoverCache: "daleel_tmdb_discover_v2",
+    hidden: "daleel_hidden_items_v1",
+    favorites: "daleel_favorites_v1",
+    watched: "daleel_watched_v1",
+    notes: "daleel_user_notes_v1",
+    recent: "daleel_recent_v1",
   };
+  const LONG_PRESS_MS = 520;
+  const MOVE_CANCEL_PX = 10;
+  const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+  const MAX_RECENT_ITEMS = 8;
   const TMDB_API_BASE = "https://api.themoviedb.org/3";
   const TMDB_IMG_BASE = "https://image.tmdb.org/t/p/w500";
   const CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 أيام
@@ -60,16 +69,29 @@
     series: [],
     lastUpdated: "",
     activeOrigin: "eg",
+    activeType: "all",
     activeGenre: "الكل",
     activeYear: "all",
+    minRating: 0,
+    hideWatched: false,
     sortBy: "rating-desc",
     searchQuery: "",
     visibleCount: DISPLAY_BATCH_SIZE,
     selectedId: null,
+    selectedTrailerKey: null,
+    trailerCache: {},
+    actionTargetId: null,
+    lastHiddenItem: null,
+    toastTimer: null,
     lastFocusedEl: null,
     serverTmdbConfigured: false,
     tmdb: loadTmdbSettings(),
     tmdbCache: loadTmdbCache(),
+    hiddenItems: loadHiddenItems(),
+    favorites: loadJsonObject(STORAGE_KEYS.favorites),
+    watched: loadJsonObject(STORAGE_KEYS.watched),
+    notes: loadJsonObject(STORAGE_KEYS.notes),
+    recent: loadRecentItems(),
     enrichmentRunId: 0,
     tmdbDiscover: {
       page: 0,
@@ -88,10 +110,20 @@
     searchInput: document.getElementById("searchInput"),
     clearSearchBtn: document.getElementById("clearSearchBtn"),
     originFilter: document.getElementById("originFilter"),
+    typeButtons: Array.from(document.querySelectorAll(".type-btn[data-type]")),
+    favTabLabel: document.getElementById("favTabLabel"),
     originButtons: Array.from(document.querySelectorAll(".segment-btn[data-origin]")),
     yearFilter: document.getElementById("yearFilter"),
+    ratingFilter: document.getElementById("ratingFilter"),
     sortSelect: document.getElementById("sortSelect"),
     genreChips: document.getElementById("genreChips"),
+    surpriseBtn: document.getElementById("surpriseBtn"),
+    hideWatchedBtn: document.getElementById("hideWatchedBtn"),
+    hideWatchedLabel: document.getElementById("hideWatchedLabel"),
+    recentSection: document.getElementById("recentSection"),
+    recentStrip: document.getElementById("recentStrip"),
+    clearRecentBtn: document.getElementById("clearRecentBtn"),
+    scrollTopBtn: document.getElementById("scrollTopBtn"),
 
     resultsCount: document.getElementById("resultsCount"),
     lastUpdated: document.getElementById("lastUpdated"),
@@ -118,9 +150,40 @@
     modalGenres: document.getElementById("modalGenres"),
     modalSynopsis: document.getElementById("modalSynopsis"),
     modalCast: document.getElementById("modalCast"),
+    modalTrailerBox: document.getElementById("modalTrailerBox"),
+    modalTrailerChips: document.getElementById("modalTrailerChips"),
+    modalTrailerExtLink: document.getElementById("modalTrailerExtLink"),
+    btnFavFromModal: document.getElementById("btnFavFromModal"),
+    btnFavLabel: document.getElementById("btnFavLabel"),
+    btnWatchedFromModal: document.getElementById("btnWatchedFromModal"),
+    btnWatchedLabel: document.getElementById("btnWatchedLabel"),
+    btnShareFromModal: document.getElementById("btnShareFromModal"),
+    modalUserStars: document.getElementById("modalUserStars"),
+    modalUserNote: document.getElementById("modalUserNote"),
     btnElcinema: document.getElementById("btnElcinema"),
     btnYoutube: document.getElementById("btnYoutube"),
     btnGoogle: document.getElementById("btnGoogle"),
+    btnHideFromModal: document.getElementById("btnHideFromModal"),
+
+    openHiddenBtn: document.getElementById("openHiddenBtn"),
+    hiddenCountLabel: document.getElementById("hiddenCountLabel"),
+    holdHint: document.getElementById("holdHint"),
+    posterActionModal: document.getElementById("posterActionModal"),
+    posterActionThumb: document.getElementById("posterActionThumb"),
+    posterActionTitle: document.getElementById("posterActionTitle"),
+    posterActionMeta: document.getElementById("posterActionMeta"),
+    posterActionFavBtn: document.getElementById("posterActionFavBtn"),
+    posterActionFavLabel: document.getElementById("posterActionFavLabel"),
+    posterActionWatchedBtn: document.getElementById("posterActionWatchedBtn"),
+    posterActionWatchedLabel: document.getElementById("posterActionWatchedLabel"),
+    posterActionHideBtn: document.getElementById("posterActionHideBtn"),
+    posterActionDetailsBtn: document.getElementById("posterActionDetailsBtn"),
+    hiddenItemsModal: document.getElementById("hiddenItemsModal"),
+    hiddenItemsList: document.getElementById("hiddenItemsList"),
+    restoreAllHiddenBtn: document.getElementById("restoreAllHiddenBtn"),
+    toastBanner: document.getElementById("toastBanner"),
+    toastMessage: document.getElementById("toastMessage"),
+    toastUndoBtn: document.getElementById("toastUndoBtn"),
 
     tmdbModal: document.getElementById("tmdbModal"),
     tmdbForm: document.getElementById("tmdbForm"),
@@ -329,6 +392,419 @@
     }
   }
 
+  /* -------------------- إخفاء الأعمال وحفظها محلياً -------------------- */
+
+  function loadHiddenItems() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.hidden);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveHiddenItems() {
+    try {
+      localStorage.setItem(STORAGE_KEYS.hidden, JSON.stringify(state.hiddenItems));
+    } catch {
+      // تجاهل أخطاء التخزين
+    }
+  }
+
+  function getHiddenCount() {
+    return Object.keys(state.hiddenItems).length;
+  }
+
+  function updateHiddenUI() {
+    const count = getHiddenCount();
+    if (els.openHiddenBtn) els.openHiddenBtn.hidden = count === 0;
+    if (els.hiddenCountLabel) els.hiddenCountLabel.textContent = `المخفية (${count})`;
+    if (els.holdHint) els.holdHint.hidden = count > 0;
+  }
+
+  function showToast(message, undoHandler = null) {
+    if (!els.toastBanner || !els.toastMessage) return;
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    els.toastMessage.textContent = message;
+    if (els.toastUndoBtn) {
+      els.toastUndoBtn.hidden = typeof undoHandler !== "function";
+      els.toastUndoBtn.onclick = () => {
+        if (state.toastTimer) clearTimeout(state.toastTimer);
+        els.toastBanner.hidden = true;
+        if (typeof undoHandler === "function") undoHandler();
+      };
+    }
+    els.toastBanner.hidden = false;
+    state.toastTimer = setTimeout(() => {
+      els.toastBanner.hidden = true;
+    }, 5500);
+  }
+
+  function hideItem(item) {
+    if (!item || !item.id) return;
+    state.hiddenItems[item.id] = {
+      id: item.id,
+      title: item.title,
+      year: item.year || null,
+      media_type: item.media_type === "movie" ? "movie" : "tv",
+      poster: item.displayPoster || item.poster || "",
+      hiddenAt: Date.now(),
+    };
+    state.lastHiddenItem = item.id;
+    saveHiddenItems();
+    updateHiddenUI();
+    populateFilters();
+    renderAll();
+
+    showToast(`تم إخفاء «${item.title}»`, () => restoreItem(item.id));
+  }
+
+  function restoreItem(id) {
+    if (!id || !state.hiddenItems[id]) return;
+    const restoredTitle = state.hiddenItems[id].title;
+    delete state.hiddenItems[id];
+    saveHiddenItems();
+    updateHiddenUI();
+    populateFilters();
+    renderAll();
+    if (els.hiddenItemsModal && !els.hiddenItemsModal.hidden) {
+      renderHiddenItemsList();
+    }
+    if (restoredTitle) {
+      showToast(`تمت استعادة «${restoredTitle}»`);
+    }
+  }
+
+  function restoreAllHiddenItems() {
+    state.hiddenItems = {};
+    saveHiddenItems();
+    updateHiddenUI();
+    populateFilters();
+    renderAll();
+    if (els.hiddenItemsModal && !els.hiddenItemsModal.hidden) {
+      closeModal(els.hiddenItemsModal);
+    }
+    showToast("تمت استعادة جميع الأعمال المخفية");
+  }
+
+  function renderHiddenItemsList() {
+    if (!els.hiddenItemsList) return;
+    els.hiddenItemsList.innerHTML = "";
+    const entries = Object.values(state.hiddenItems).sort(
+      (a, b) => (Number(b.hiddenAt) || 0) - (Number(a.hiddenAt) || 0)
+    );
+    if (els.restoreAllHiddenBtn) {
+      els.restoreAllHiddenBtn.hidden = entries.length === 0;
+    }
+    if (!entries.length) {
+      els.hiddenItemsList.appendChild(
+        createEl("p", "hidden-empty-note", "لا توجد أعمال مخفية حالياً.")
+      );
+      return;
+    }
+    entries.forEach((entry) => {
+      const row = createEl("div", "hidden-item-row");
+      const info = createEl("div", "hidden-item-info");
+
+      if (entry.poster) {
+        const img = document.createElement("img");
+        img.className = "hidden-item-thumb";
+        img.src = entry.poster;
+        img.alt = "";
+        img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
+        info.appendChild(img);
+      } else {
+        info.appendChild(
+          createEl("div", "hidden-item-thumb placeholder", (entry.title || "؟").slice(0, 1))
+        );
+      }
+
+      const textWrap = createEl("div", "hidden-item-text");
+      textWrap.appendChild(createEl("p", "hidden-item-title", entry.title || "بدون عنوان"));
+      const meta = [entry.media_type === "movie" ? "فيلم" : "مسلسل", entry.year]
+        .filter(Boolean)
+        .join(" · ");
+      textWrap.appendChild(createEl("p", "hidden-item-meta", meta));
+      info.appendChild(textWrap);
+
+      const restoreBtn = createEl("button", "btn btn-secondary", "استعادة");
+      restoreBtn.type = "button";
+      restoreBtn.addEventListener("click", () => restoreItem(entry.id));
+
+      row.append(info, restoreBtn);
+      els.hiddenItemsList.appendChild(row);
+    });
+  }
+
+  function pickBestTrailer(videosObj) {
+    const list = Array.isArray(videosObj?.results) ? videosObj.results : [];
+    const candidates = list.filter(
+      (v) => v && v.site === "YouTube" && YOUTUBE_ID_RE.test(String(v.key || ""))
+    );
+    if (!candidates.length) return null;
+
+    const score = (v) => {
+      let s = 0;
+      if (v.type === "Trailer") s += 100;
+      else if (v.type === "Teaser") s += 60;
+      else if (v.type === "Clip" || v.type === "Featurette") s += 20;
+      if (v.official) s += 30;
+      if (v.iso_639_1 === "ar") s += 25;
+      else if (v.iso_639_1 === "en") s += 10;
+      return s;
+    };
+
+    candidates.sort((a, b) => score(b) - score(a));
+    const best = candidates[0];
+    return {
+      key: String(best.key),
+      name: String(best.name || "التريلر الرسمي").trim(),
+      official: Boolean(best.official),
+      language: String(best.iso_639_1 || "").trim(),
+    };
+  }
+
+  /* -------------------- المفضلة، المشاهدة، الملاحظات والأخيرة -------------------- */
+
+  function loadJsonObject(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveJsonObject(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // تجاهل أخطاء التخزين
+    }
+  }
+
+  function loadRecentItems() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.recent);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.slice(0, MAX_RECENT_ITEMS) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function recordRecentItem(item) {
+    if (!item?.id) return;
+    const next = [
+      {
+        id: item.id,
+        title: item.title,
+        poster: item.displayPoster || item.poster || "",
+        media_type: item.media_type === "movie" ? "movie" : "tv",
+      },
+      ...state.recent.filter((r) => r && r.id !== item.id),
+    ].slice(0, MAX_RECENT_ITEMS);
+    state.recent = next;
+    saveJsonObject(STORAGE_KEYS.recent, next);
+    renderRecentStrip();
+  }
+
+  function renderRecentStrip() {
+    if (!els.recentSection || !els.recentStrip) return;
+    const visible = state.recent.filter((r) => r && !state.hiddenItems[r.id]);
+    if (!visible.length) {
+      els.recentSection.hidden = true;
+      els.recentStrip.innerHTML = "";
+      return;
+    }
+    els.recentSection.hidden = false;
+    els.recentStrip.innerHTML = "";
+    visible.forEach((entry) => {
+      const chip = createEl("button", "recent-chip");
+      chip.type = "button";
+      if (entry.poster) {
+        const img = document.createElement("img");
+        img.className = "recent-chip-thumb";
+        img.src = entry.poster;
+        img.alt = "";
+        img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
+        chip.appendChild(img);
+      }
+      chip.appendChild(createEl("span", "recent-chip-text", entry.title || ""));
+      chip.addEventListener("click", () => openDetailModal(entry.id, chip));
+      els.recentStrip.appendChild(chip);
+    });
+  }
+
+  function isFavorite(id) {
+    return Boolean(id && state.favorites[id]);
+  }
+
+  function isWatched(id) {
+    return Boolean(id && state.watched[id]);
+  }
+
+  function toggleFavorite(item) {
+    if (!item?.id) return false;
+    let added = false;
+    if (state.favorites[item.id]) {
+      delete state.favorites[item.id];
+      showToast(`تمت إزالة «${item.title}» من المفضلة`);
+    } else {
+      state.favorites[item.id] = {
+        id: item.id,
+        title: item.title,
+        year: item.year || null,
+        media_type: item.media_type === "movie" ? "movie" : "tv",
+        addedAt: Date.now(),
+      };
+      added = true;
+      showToast(`تمت إضافة «${item.title}» للمفضلة`);
+    }
+    saveJsonObject(STORAGE_KEYS.favorites, state.favorites);
+    updatePersonalUI();
+    renderAll();
+    if (state.selectedId === item.id && !els.detailModal.hidden) {
+      updateModalPersonalButtons(item);
+    }
+    return added;
+  }
+
+  function toggleWatched(item) {
+    if (!item?.id) return false;
+    let marked = false;
+    if (state.watched[item.id]) {
+      delete state.watched[item.id];
+      showToast(`تمت إزالة علامة المشاهدة عن «${item.title}»`);
+    } else {
+      state.watched[item.id] = { watchedAt: Date.now() };
+      marked = true;
+      showToast(`تم تحديد «${item.title}» كـ «تمت المشاهدة»`);
+    }
+    saveJsonObject(STORAGE_KEYS.watched, state.watched);
+    updatePersonalUI();
+    renderAll();
+    if (state.selectedId === item.id && !els.detailModal.hidden) {
+      updateModalPersonalButtons(item);
+    }
+    return marked;
+  }
+
+  function updatePersonalUI() {
+    const favCount = Object.keys(state.favorites).length;
+    if (els.favTabLabel) {
+      els.favTabLabel.textContent = favCount > 0 ? `المفضلة (${favCount})` : "المفضلة";
+    }
+    const watchedCount = Object.keys(state.watched).length;
+    if (els.hideWatchedBtn) {
+      els.hideWatchedBtn.hidden = watchedCount === 0;
+      els.hideWatchedBtn.classList.toggle("is-active", state.hideWatched);
+      els.hideWatchedBtn.setAttribute("aria-pressed", String(state.hideWatched));
+    }
+    if (els.hideWatchedLabel) {
+      els.hideWatchedLabel.textContent = state.hideWatched
+        ? `عرض المشاهَد (${watchedCount})`
+        : "إخفاء المشاهَد";
+    }
+  }
+
+  function createHeartSvg(size = 15, filled = false) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", filled ? "currentColor" : "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2.1");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute(
+      "d",
+      "M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"
+    );
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function createCheckSvg(size = 11) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "3");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const poly = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+    poly.setAttribute("points", "20 6 9 17 4 12");
+    svg.appendChild(poly);
+    return svg;
+  }
+
+  function getItemUserMeta(id) {
+    const existing = state.notes[id];
+    return existing && typeof existing === "object" ? existing : { rating: 0, note: "" };
+  }
+
+  function saveItemUserMeta(id, patch) {
+    if (!id) return;
+    const prev = getItemUserMeta(id);
+    const next = {
+      rating: patch.rating !== undefined ? Number(patch.rating) || 0 : prev.rating || 0,
+      note: patch.note !== undefined ? String(patch.note).slice(0, 400) : prev.note || "",
+    };
+    if (!next.rating && !next.note.trim()) {
+      delete state.notes[id];
+    } else {
+      state.notes[id] = next;
+    }
+    saveJsonObject(STORAGE_KEYS.notes, state.notes);
+  }
+
+  async function fetchYouTubeTrailersForItem(item) {
+    if (!item || !item.id) return;
+    const cacheEntry = state.trailerCache[item.id];
+    if (cacheEntry && cacheEntry.loaded) return;
+
+    const isMovie = item.media_type === "movie";
+    const kindWord = isMovie ? "فيلم" : "مسلسل";
+    const query = `تريلر ${kindWord} ${item.title}${item.year ? ` ${item.year}` : ""}`;
+    state.trailerCache[item.id] = { loaded: false, loading: true, results: [] };
+    if (state.selectedId === item.id && !els.detailModal.hidden) {
+      renderTrailerSection(item);
+    }
+
+    try {
+      const url = new URL("/api/youtube/trailer", window.location.origin);
+      url.searchParams.set("q", query);
+      url.searchParams.set("title", item.title);
+      const res = await fetch(url.toString());
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const results = Array.isArray(data?.results)
+        ? data.results.filter((v) => v && YOUTUBE_ID_RE.test(String(v.key || "")))
+        : [];
+      state.trailerCache[item.id] = { loaded: true, loading: false, results };
+    } catch {
+      state.trailerCache[item.id] = { loaded: true, loading: false, results: [] };
+    }
+
+    if (state.selectedId === item.id && !els.detailModal.hidden) {
+      renderTrailerSection(item);
+    }
+  }
+
   function hasActiveTmdb() {
     return state.serverTmdbConfigured || (state.tmdb.enabled && Boolean(state.tmdb.apiKey));
   }
@@ -349,22 +825,30 @@
   /* -------------------- تحميل ودمج البيانات -------------------- */
 
   function normalizeSeriesList(payload) {
-    const list = Array.isArray(payload) ? payload : payload?.series;
-    if (!Array.isArray(list)) return [];
+    const rawItems = Array.isArray(payload)
+      ? payload
+      : [
+          ...(Array.isArray(payload?.series) ? payload.series.map((s) => ({ ...s, media_type: s.media_type || "tv" })) : []),
+          ...(Array.isArray(payload?.movies) ? payload.movies.map((m) => ({ ...m, media_type: m.media_type || "movie" })) : []),
+        ];
+    if (!rawItems.length) return [];
 
-    return list.map((item, idx) => {
+    return rawItems.map((item, idx) => {
+      const mediaType = item.media_type === "movie" ? "movie" : "tv";
       const tmdbId = Number(item.tmdb_id || item.tmdb?.tmdbId) || null;
       return {
-        id: item.id || `series-${idx + 1}`,
+        id: item.id || `${mediaType}-${idx + 1}`,
+        media_type: mediaType,
         title: String(item.title || "بدون عنوان").trim(),
         original_title: item.original_title ? String(item.original_title).trim() : "",
         year: Number(item.year) || null,
         country: item.country ? String(item.country).trim() : "",
         rating: Number.isFinite(Number(item.rating)) ? Number(item.rating) : 0,
-        rating_source: item.rating_source || "ElCinema",
+        rating_source: item.rating_source || (mediaType === "movie" ? "TMDB" : "ElCinema"),
         votes: Number(item.votes) || 0,
         genres: Array.isArray(item.genres) ? item.genres.filter(Boolean) : [],
         episodes: Number(item.episodes) || null,
+        runtime: Number(item.runtime) || null,
         synopsis: item.synopsis ? String(item.synopsis).trim() : "",
         cast: Array.isArray(item.cast) ? item.cast.filter(Boolean) : [],
         poster: item.poster ? String(item.poster).trim() : "",
@@ -377,14 +861,18 @@
               rating: Number.isFinite(Number(item.rating)) ? Number(item.rating) : 0,
               voteCount: Number(item.votes) || 0,
               episodes: Number(item.episodes) || null,
+              runtime: Number(item.runtime) || null,
               cast: Array.isArray(item.cast) ? item.cast.filter(Boolean) : [],
+              trailer: null,
               detailsLoaded: Array.isArray(item.cast) && item.cast.length > 0,
+              videosLoaded: false,
             }
           : null,
         displayPoster: item.poster ? String(item.poster).trim() : "",
         displaySynopsis: item.synopsis ? String(item.synopsis).trim() : "",
         displayCast: Array.isArray(item.cast) ? item.cast.filter(Boolean) : [],
         displayEpisodes: Number(item.episodes) || null,
+        displayRuntime: Number(item.runtime) || null,
       };
     });
   }
@@ -516,13 +1004,14 @@
       let proxyPath = null;
       if (path === "/configuration") proxyPath = "/api/tmdb/configuration";
       else if (path === "/discover/tv") proxyPath = "/api/tmdb/discover";
+      else if (path === "/discover/movie") proxyPath = "/api/tmdb/discover/movie";
       else if (path === "/search/tv") proxyPath = "/api/tmdb/search";
-      else if (/^\/tv\/\d+$/.test(path)) proxyPath = `/api/tmdb${path}`;
+      else if (/^\/(tv|movie)\/\d+$/.test(path)) proxyPath = `/api/tmdb${path}`;
 
       if (proxyPath) {
         const proxyUrl = new URL(proxyPath, window.location.origin);
         Object.entries(params).forEach(([k, v]) => {
-          if (k === "append_to_response") return;
+          if (k === "append_to_response" || k === "include_video_language") return;
           if (v !== undefined && v !== null && v !== "") {
             proxyUrl.searchParams.set(k, String(v));
           }
@@ -583,12 +1072,14 @@
 
     const details = await tmdbFetch(`/tv/${bestMatch.id}`, {
       language: state.tmdb.language,
-      append_to_response: "credits",
+      append_to_response: "credits,videos",
+      include_video_language: "ar,en,null",
     });
 
     const castNames = Array.isArray(details?.credits?.cast)
       ? details.credits.cast.slice(0, 8).map((c) => c.name).filter(Boolean)
       : [];
+    const trailer = pickBestTrailer(details?.videos);
 
     return {
       tmdbId: bestMatch.id,
@@ -602,6 +1093,8 @@
       voteCount: Number(details?.vote_count || bestMatch.vote_count || 0),
       episodes: Number(details?.number_of_episodes) || null,
       cast: castNames,
+      trailer,
+      videosLoaded: true,
     };
   }
 
@@ -869,29 +1362,42 @@
     }
   }
 
-    // جلب تفاصيل البطولة والحلقات لأي عمل يحمل tmdbId
+  // جلب تفاصيل البطولة والحلقات/المدة والتريلر لأي عمل يحمل tmdbId
   async function ensureDiscoveredDetails(item) {
     if (!hasActiveTmdb()) return;
-    if (!item?.tmdb?.tmdbId || item.tmdb.detailsLoaded) return;
+    if (!item?.tmdb?.tmdbId || (item.tmdb.detailsLoaded && item.tmdb.videosLoaded)) return;
 
+    const isMovie = item.media_type === "movie";
     try {
-      const details = await tmdbFetch(`/tv/${item.tmdb.tmdbId}`, {
+      const details = await tmdbFetch(`/${isMovie ? "movie" : "tv"}/${item.tmdb.tmdbId}`, {
         language: state.tmdb.language,
-        append_to_response: "credits",
+        append_to_response: "credits,videos",
+        include_video_language: "ar,en,null",
       });
       const castNames = Array.isArray(details?.credits?.cast)
         ? details.credits.cast.slice(0, 8).map((c) => c.name).filter(Boolean)
         : [];
-      const episodes = Number(details?.number_of_episodes) || item.displayEpisodes;
+      const episodes = isMovie ? null : Number(details?.number_of_episodes) || item.displayEpisodes;
+      const runtime = isMovie ? Number(details?.runtime) || item.displayRuntime : null;
       const overview = (details?.overview || item.displaySynopsis || "").trim();
+      const trailer = pickBestTrailer(details?.videos);
 
       item.tmdb.detailsLoaded = true;
-      item.tmdb.cast = castNames;
-      item.tmdb.episodes = episodes;
-      if (!item.cast?.length) item.cast = castNames;
-      if (!item.displayCast?.length) item.displayCast = castNames;
-      if (!item.episodes) item.episodes = episodes;
-      if (!item.displayEpisodes) item.displayEpisodes = episodes;
+      item.tmdb.videosLoaded = true;
+      item.tmdb.trailer = trailer;
+      if (castNames.length) item.tmdb.cast = castNames;
+      if (episodes) {
+        item.tmdb.episodes = episodes;
+        if (!item.episodes) item.episodes = episodes;
+        if (!item.displayEpisodes) item.displayEpisodes = episodes;
+      }
+      if (runtime) {
+        item.tmdb.runtime = runtime;
+        if (!item.runtime) item.runtime = runtime;
+        if (!item.displayRuntime) item.displayRuntime = runtime;
+      }
+      if (!item.cast?.length && castNames.length) item.cast = castNames;
+      if (!item.displayCast?.length && castNames.length) item.displayCast = castNames;
       if (!item.displaySynopsis && overview) {
         item.synopsis = overview;
         item.displaySynopsis = overview;
@@ -902,9 +1408,23 @@
       }
 
       if (state.selectedId === item.id && !els.detailModal.hidden) {
-        renderModalContent(item);
+        if (!item.tmdb.trailer) {
+          fetchYouTubeTrailersForItem(item);
+        } else {
+          renderTrailerSection(item);
+        }
+        if (castNames.length && els.modalCast) {
+          els.modalCast.textContent = item.displayCast.join(" · ");
+        }
+        if (overview && els.modalSynopsis) {
+          els.modalSynopsis.textContent = item.displaySynopsis;
+        }
       }
     } catch (err) {
+      item.tmdb.videosLoaded = true;
+      if (state.selectedId === item.id && !els.detailModal.hidden) {
+        fetchYouTubeTrailersForItem(item);
+      }
       console.warn(`Failed to fetch TMDB details for ${item.title}:`, err);
     }
   }
@@ -991,11 +1511,20 @@
     state.activeYear = els.yearFilter.value;
     if (els.originFilter) els.originFilter.value = state.activeOrigin;
     updateOriginButtonStates();
+    updateTypeButtonStates();
   }
 
   function updateOriginButtonStates() {
     els.originButtons.forEach((btn) => {
       const isActive = btn.getAttribute("data-origin") === state.activeOrigin;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+    });
+  }
+
+  function updateTypeButtonStates() {
+    els.typeButtons.forEach((btn) => {
+      const isActive = btn.getAttribute("data-type") === state.activeType;
       btn.classList.toggle("active", isActive);
       btn.setAttribute("aria-pressed", String(isActive));
     });
@@ -1007,13 +1536,20 @@
   }
 
   function getOriginScopedSeries() {
+    let list = state.series.filter((item) => !state.hiddenItems[item.id]);
+    if (state.activeType === "favorites") {
+      return list.filter((item) => isFavorite(item.id));
+    }
+    if (state.activeType === "tv" || state.activeType === "movie") {
+      list = list.filter((item) => item.media_type === state.activeType);
+    }
     if (state.activeOrigin === "eg") {
-      return state.series.filter(isEgyptianSeries);
+      return list.filter(isEgyptianSeries);
     }
     if (state.activeOrigin === "arab") {
-      return state.series.filter((item) => !isEgyptianSeries(item));
+      return list.filter((item) => !isEgyptianSeries(item));
     }
-    return state.series;
+    return list;
   }
 
   function updateGenreChipStates() {
@@ -1029,6 +1565,12 @@
     const scoped = getOriginScopedSeries();
 
     const filtered = scoped.filter((item) => {
+      if (state.hideWatched && isWatched(item.id)) {
+        return false;
+      }
+      if (state.minRating > 0 && (Number(item.rating) || 0) < state.minRating) {
+        return false;
+      }
       if (state.activeGenre !== "الكل" && !item.genres.includes(state.activeGenre)) {
         return false;
       }
@@ -1100,12 +1642,23 @@
           ? "عربي"
           : "مصري وعربي";
 
+    const typeLabel =
+      state.activeType === "favorites"
+        ? "في المفضلة"
+        : state.activeType === "movie"
+          ? "فيلم"
+          : state.activeType === "tv"
+            ? "مسلسل"
+            : "عمل";
+
     const visibleList = list.slice(0, state.visibleCount);
 
     els.resultsCount.textContent =
-      list.length === scoped.length
-        ? `عرض ${visibleList.length} من ${list.length} مسلسل · ${originLabel}`
-        : `عرض ${visibleList.length} من أصل ${list.length} نتيجة (${scoped.length} ${originLabel})`;
+      state.activeType === "favorites"
+        ? `عرض ${visibleList.length} من ${list.length} عمل في المفضلة`
+        : list.length === scoped.length
+          ? `عرض ${visibleList.length} من ${list.length} ${typeLabel} · ${originLabel}`
+          : `عرض ${visibleList.length} من أصل ${list.length} نتيجة (${scoped.length} ${typeLabel} ${originLabel})`;
 
     if (list.length === 0) {
       els.emptyState.hidden = false;
@@ -1116,11 +1669,78 @@
 
     const fragment = document.createDocumentFragment();
     visibleList.forEach((item) => {
+      const isMovie = item.media_type === "movie";
       const card = document.createElement("button");
       card.type = "button";
       card.className = "series-card";
-      card.setAttribute("aria-label", `عرض تفاصيل مسلسل ${item.title}`);
-      card.addEventListener("click", () => openDetailModal(item.id, card));
+      card.setAttribute(
+        "aria-label",
+        `عرض تفاصيل ${isMovie ? "فيلم" : "مسلسل"} ${item.title} — اضغط مطوّلاً للإخفاء`
+      );
+
+      let holdTimer = null;
+      let startX = 0;
+      let startY = 0;
+      let suppressClick = false;
+
+      const cancelHold = () => {
+        if (holdTimer) {
+          clearTimeout(holdTimer);
+          holdTimer = null;
+        }
+        card.classList.remove("is-holding");
+      };
+
+      card.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        suppressClick = false;
+        startX = e.clientX || 0;
+        startY = e.clientY || 0;
+        card.classList.add("is-holding");
+        holdTimer = setTimeout(() => {
+          holdTimer = null;
+          suppressClick = true;
+          card.classList.remove("is-holding");
+          if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+            try {
+              navigator.vibrate(18);
+            } catch {
+              // تجاهل
+            }
+          }
+          openPosterActionSheet(item, card);
+        }, LONG_PRESS_MS);
+      });
+
+      card.addEventListener("pointermove", (e) => {
+        if (!holdTimer) return;
+        const dx = Math.abs((e.clientX || 0) - startX);
+        const dy = Math.abs((e.clientY || 0) - startY);
+        if (dx > MOVE_CANCEL_PX || dy > MOVE_CANCEL_PX) {
+          cancelHold();
+        }
+      });
+
+      card.addEventListener("pointerup", cancelHold);
+      card.addEventListener("pointercancel", cancelHold);
+      card.addEventListener("pointerleave", cancelHold);
+
+      card.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        cancelHold();
+        suppressClick = true;
+        openPosterActionSheet(item, card);
+      });
+
+      card.addEventListener("click", (e) => {
+        if (suppressClick) {
+          e.preventDefault();
+          e.stopPropagation();
+          suppressClick = false;
+          return;
+        }
+        openDetailModal(item.id, card);
+      });
 
       const frame = createEl("div", "poster-frame");
       frame.appendChild(buildPosterMedia(item));
@@ -1129,11 +1749,35 @@
       ratingBadge.append(createStarIcon(11), createEl("span", "", formatRating(item.rating)));
       frame.appendChild(ratingBadge);
 
+      const favActive = isFavorite(item.id);
+      const favBtn = createEl("button", `card-fav-btn${favActive ? " is-fav" : ""}`);
+      favBtn.type = "button";
+      favBtn.setAttribute("aria-label", favActive ? `إزالة ${item.title} من المفضلة` : `إضافة ${item.title} للمفضلة`);
+      favBtn.setAttribute("aria-pressed", String(favActive));
+      favBtn.appendChild(createHeartSvg(14, favActive));
+      favBtn.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        cancelHold();
+      });
+      favBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleFavorite(item);
+      });
+      frame.appendChild(favBtn);
+
+      if (isWatched(item.id)) {
+        const wBadge = createEl("span", "watched-badge");
+        wBadge.append(createCheckSvg(10), createEl("span", "", "شاهدته"));
+        frame.appendChild(wBadge);
+      }
+
       const body = createEl("div", "card-body");
       body.appendChild(createEl("h2", "card-title", item.title));
 
       const metaBits = [
         item.year,
+        isMovie ? "فيلم" : "مسلسل",
         item.genres?.[0] || item.country,
       ].filter(Boolean);
       body.appendChild(createEl("p", "card-meta", metaBits.join(" · ")));
@@ -1158,15 +1802,260 @@
 
   function closeModal(modalEl) {
     modalEl.hidden = true;
-    if (els.detailModal.hidden && els.tmdbModal.hidden && (!els.iosInstallModal || els.iosInstallModal.hidden)) {
+    const anyOpen = [
+      els.detailModal,
+      els.tmdbModal,
+      els.iosInstallModal,
+      els.posterActionModal,
+      els.hiddenItemsModal,
+    ].some((m) => m && !m.hidden);
+    if (!anyOpen) {
       document.body.style.overflow = "";
     }
     if (modalEl === els.detailModal) {
       state.selectedId = null;
+      state.selectedTrailerKey = null;
+      if (els.modalTrailerBox) els.modalTrailerBox.innerHTML = "";
+      if (els.modalTrailerChips) {
+        els.modalTrailerChips.innerHTML = "";
+        els.modalTrailerChips.hidden = true;
+      }
+    }
+    if (modalEl === els.posterActionModal) {
+      state.actionTargetId = null;
     }
     if (state.lastFocusedEl && typeof state.lastFocusedEl.focus === "function") {
       state.lastFocusedEl.focus();
     }
+  }
+
+  function openPosterActionSheet(item, triggerEl) {
+    if (!els.posterActionModal || !item) return;
+    state.actionTargetId = item.id;
+    els.posterActionThumb.innerHTML = "";
+    els.posterActionThumb.appendChild(buildPosterMedia(item));
+    els.posterActionTitle.textContent = item.title;
+    const isMovie = item.media_type === "movie";
+    const meta = [isMovie ? "فيلم" : "مسلسل", item.year, item.country].filter(Boolean).join(" · ");
+    els.posterActionMeta.textContent = meta;
+    if (els.posterActionFavLabel) {
+      els.posterActionFavLabel.textContent = isFavorite(item.id)
+        ? "إزالة من المفضلة"
+        : "إضافة للمفضلة";
+    }
+    if (els.posterActionWatchedLabel) {
+      els.posterActionWatchedLabel.textContent = isWatched(item.id)
+        ? "إزالة علامة «تمت المشاهدة»"
+        : "تحديد كـ «تمت المشاهدة»";
+    }
+    openModal(els.posterActionModal, triggerEl);
+  }
+
+  function updateModalPersonalButtons(item) {
+    const fav = isFavorite(item.id);
+    if (els.btnFavFromModal) {
+      els.btnFavFromModal.classList.toggle("is-fav", fav);
+      els.btnFavFromModal.setAttribute("aria-pressed", String(fav));
+    }
+    if (els.btnFavLabel) {
+      els.btnFavLabel.textContent = fav ? "في المفضلة" : "إضافة للمفضلة";
+    }
+    const watched = isWatched(item.id);
+    if (els.btnWatchedFromModal) {
+      els.btnWatchedFromModal.classList.toggle("is-watched", watched);
+      els.btnWatchedFromModal.setAttribute("aria-pressed", String(watched));
+    }
+    if (els.btnWatchedLabel) {
+      els.btnWatchedLabel.textContent = watched ? "شاهدته ✓" : "تمت المشاهدة";
+    }
+  }
+
+  function renderUserRatingStars(item) {
+    if (!els.modalUserStars) return;
+    els.modalUserStars.innerHTML = "";
+    const meta = getItemUserMeta(item.id);
+    const current = Number(meta.rating) || 0;
+    for (let i = 1; i <= 10; i += 1) {
+      const btn = createEl("button", `user-star-btn${i <= current ? " active" : ""}`);
+      btn.type = "button";
+      btn.setAttribute("aria-label", `تقييم ${i} من 10`);
+      btn.setAttribute("aria-pressed", String(i === current));
+      btn.appendChild(createStarIcon(14));
+      btn.addEventListener("click", () => {
+        const nextVal = i === current ? 0 : i;
+        saveItemUserMeta(item.id, { rating: nextVal });
+        renderUserRatingStars(item);
+      });
+      els.modalUserStars.appendChild(btn);
+    }
+    if (current > 0) {
+      els.modalUserStars.appendChild(createEl("span", "user-rating-value", `${current}/10`));
+    }
+  }
+
+  function createPlaySvg(size = 20) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("fill", "currentColor");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "M8 5.5v13l11-6.5-11-6.5z");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function getItemTrailerCandidates(item) {
+    const list = [];
+    const seen = new Set();
+    const pushIfValid = (entry) => {
+      if (!entry || !YOUTUBE_ID_RE.test(String(entry.key || ""))) return;
+      if (seen.has(entry.key)) return;
+      seen.add(entry.key);
+      list.push(entry);
+    };
+    if (item.tmdb?.trailer) pushIfValid(item.tmdb.trailer);
+    const ytCache = state.trailerCache[item.id];
+    if (Array.isArray(ytCache?.results)) {
+      ytCache.results.forEach(pushIfValid);
+    }
+    return list;
+  }
+
+  function loadTrailerIframe(item, trailer) {
+    if (!els.modalTrailerBox || !trailer || !YOUTUBE_ID_RE.test(trailer.key)) return;
+    const wrap = createEl("div", "trailer-player-wrap");
+    const iframe = document.createElement("iframe");
+    iframe.className = "trailer-iframe";
+    iframe.src = `https://www.youtube-nocookie.com/embed/${trailer.key}?autoplay=1&rel=0&playsinline=1`;
+    iframe.title = `تريلر ${item.title}`;
+    iframe.allow =
+      "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+    iframe.referrerPolicy = "strict-origin-when-cross-origin";
+    iframe.allowFullscreen = true;
+    wrap.appendChild(iframe);
+    els.modalTrailerBox.innerHTML = "";
+    els.modalTrailerBox.appendChild(wrap);
+  }
+
+  function renderTrailerSection(item, autoPlay = false) {
+    if (!els.modalTrailerBox) return;
+    els.modalTrailerBox.innerHTML = "";
+    if (els.modalTrailerChips) {
+      els.modalTrailerChips.innerHTML = "";
+      els.modalTrailerChips.hidden = true;
+    }
+
+    const isMovie = item.media_type === "movie";
+    const kindWord = isMovie ? "فيلم" : "مسلسل";
+    const trailerQuery = `تريلر ${kindWord} ${item.title}${item.year ? ` ${item.year}` : ""}`;
+    const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(trailerQuery)}`;
+
+    const candidates = getItemTrailerCandidates(item);
+    if (candidates.length > 0) {
+      const selected =
+        candidates.find((c) => c.key === state.selectedTrailerKey) || candidates[0];
+      state.selectedTrailerKey = selected.key;
+
+      const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(selected.key)}`;
+      if (els.modalTrailerExtLink) {
+        els.modalTrailerExtLink.href = watchUrl;
+        els.modalTrailerExtLink.textContent = "فتح في يوتيوب ↗";
+        els.modalTrailerExtLink.hidden = false;
+      }
+
+      if (autoPlay) {
+        loadTrailerIframe(item, selected);
+      } else {
+        const previewBtn = document.createElement("button");
+        previewBtn.type = "button";
+        previewBtn.className = "trailer-preview-btn";
+        previewBtn.setAttribute("aria-label", `تشغيل تريلر ${item.title} مباشرة داخل الموقع`);
+
+        const thumb = document.createElement("img");
+        thumb.className = "trailer-preview-img";
+        thumb.src = `https://i.ytimg.com/vi/${selected.key}/hqdefault.jpg`;
+        thumb.alt = `صورة تريلر ${item.title}`;
+        thumb.loading = "lazy";
+        thumb.referrerPolicy = "no-referrer";
+
+        const scrim = createEl("div", "trailer-preview-scrim");
+        const circle = createEl("span", "trailer-play-circle");
+        circle.appendChild(createPlaySvg(22));
+        scrim.appendChild(circle);
+        const captionParts = [selected.name || `تريلر ${item.title}`, selected.duration]
+          .filter(Boolean)
+          .join(" · ");
+        scrim.appendChild(createEl("span", "trailer-caption", captionParts));
+
+        previewBtn.append(thumb, scrim);
+        previewBtn.addEventListener("click", () => loadTrailerIframe(item, selected));
+        els.modalTrailerBox.appendChild(previewBtn);
+      }
+
+      if (candidates.length > 1 && els.modalTrailerChips) {
+        els.modalTrailerChips.hidden = false;
+        candidates.forEach((cand, idx) => {
+          const chip = createEl(
+            "button",
+            `trailer-chip${cand.key === selected.key ? " active" : ""}`,
+            `تريلر ${idx + 1}${cand.duration ? ` (${cand.duration})` : ""}`
+          );
+          chip.type = "button";
+          chip.title = cand.name || "";
+          chip.addEventListener("click", () => {
+            state.selectedTrailerKey = cand.key;
+            renderTrailerSection(item, true);
+          });
+          els.modalTrailerChips.appendChild(chip);
+        });
+      }
+      return;
+    }
+
+    if (els.modalTrailerExtLink) {
+      els.modalTrailerExtLink.hidden = true;
+    }
+
+    const ytCache = state.trailerCache[item.id];
+    const isLoadingVideos =
+      (hasActiveTmdb() && item.tmdb?.tmdbId && !item.tmdb.videosLoaded) ||
+      Boolean(ytCache?.loading);
+
+    const fallback = createEl("div", "trailer-fallback-card");
+    const info = createEl("div", "trailer-fallback-info");
+    const badge = createEl("span", "trailer-yt-badge");
+    badge.appendChild(createPlaySvg(15));
+    const textWrap = createEl("div", "trailer-fallback-text");
+    textWrap.appendChild(
+      createEl(
+        "strong",
+        "",
+        isLoadingVideos ? "جارٍ تحميل التريلر..." : `تريلر ${kindWord} ${item.title}`
+      )
+    );
+    textWrap.appendChild(
+      createEl(
+        "small",
+        "",
+        isLoadingVideos
+          ? "نجهّز المشغّل مباشرة داخل الصفحة."
+          : "لم نعثر على فيديو مضمّن تلقائياً — يمكنك البحث عنه على يوتيوب."
+      )
+    );
+    info.append(badge, textWrap);
+
+    if (!isLoadingVideos) {
+      const searchBtn = createEl("a", "btn btn-secondary", "بحث في يوتيوب");
+      searchBtn.href = ytSearchUrl;
+      searchBtn.target = "_blank";
+      searchBtn.rel = "noopener noreferrer";
+      fallback.append(info, searchBtn);
+    } else {
+      fallback.appendChild(info);
+    }
+    els.modalTrailerBox.appendChild(fallback);
   }
 
   function renderModalContent(item) {
@@ -1182,11 +2071,15 @@
     }
 
     // البيانات الأساسية
+    const isMovie = item.media_type === "movie";
     els.modalMetaRow.innerHTML = "";
     const metaItems = [
+      isMovie ? "فيلم" : "مسلسل",
       item.year,
       item.country,
-      item.displayEpisodes ? `${item.displayEpisodes} حلقة` : null,
+      isMovie
+        ? (item.displayRuntime ? `${item.displayRuntime} دقيقة` : null)
+        : (item.displayEpisodes ? `${item.displayEpisodes} حلقة` : null),
     ].filter(Boolean);
     metaItems.forEach((txt, idx) => {
       if (idx > 0) {
@@ -1230,26 +2123,42 @@
       : "غير متوفر حالياً.";
 
     // الروابط السريعة
-    const searchPhrase = `مسلسل ${item.title}${item.year ? ` ${item.year}` : ""}`;
+    const kindWord = isMovie ? "فيلم" : "مسلسل";
+    const searchPhrase = `${kindWord} ${item.title}${item.year ? ` ${item.year}` : ""}`;
     els.btnElcinema.href =
       item.elcinema_url ||
       `https://elcinema.com/index/search/?q=${encodeURIComponent(item.title)}`;
     els.btnElcinema.textContent = item.elcinema_url
-      ? "صفحة المسلسل على ElCinema"
+      ? `صفحة ${isMovie ? "الفيلم" : "المسلسل"} على ElCinema`
       : "بحث في ElCinema";
     els.btnYoutube.href = `https://www.youtube.com/results?search_query=${encodeURIComponent(
       searchPhrase
     )}`;
     els.btnGoogle.href = `https://www.google.com/search?q=${encodeURIComponent(searchPhrase)}`;
+
+    updateModalPersonalButtons(item);
+    renderUserRatingStars(item);
+    if (els.modalUserNote) {
+      els.modalUserNote.value = getItemUserMeta(item.id).note || "";
+    }
+    renderTrailerSection(item);
   }
 
   function openDetailModal(id, triggerEl) {
     const item = state.series.find((s) => s.id === id);
     if (!item) return;
     state.selectedId = id;
+    state.selectedTrailerKey = null;
+    recordRecentItem(item);
     renderModalContent(item);
     openModal(els.detailModal, triggerEl);
-    ensureDiscoveredDetails(item);
+
+    const needTmdb = hasActiveTmdb() && item.tmdb?.tmdbId && (!item.tmdb.detailsLoaded || !item.tmdb.videosLoaded);
+    if (needTmdb) {
+      ensureDiscoveredDetails(item);
+    } else if (!item.tmdb?.trailer) {
+      fetchYouTubeTrailersForItem(item);
+    }
   }
 
   function openTmdbModal() {
@@ -1288,6 +2197,15 @@
       });
     }
 
+    els.typeButtons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.activeType = btn.getAttribute("data-type") || "all";
+        state.visibleCount = DISPLAY_BATCH_SIZE;
+        populateFilters();
+        renderAll();
+      });
+    });
+
     els.originButtons.forEach((btn) => {
       btn.addEventListener("click", () => {
         const nextOrigin = btn.getAttribute("data-origin") || "eg";
@@ -1305,6 +2223,54 @@
       renderGrid();
     });
 
+    if (els.ratingFilter) {
+      els.ratingFilter.addEventListener("change", () => {
+        state.minRating = Number(els.ratingFilter.value) || 0;
+        state.visibleCount = DISPLAY_BATCH_SIZE;
+        renderGrid();
+      });
+    }
+
+    if (els.hideWatchedBtn) {
+      els.hideWatchedBtn.addEventListener("click", () => {
+        state.hideWatched = !state.hideWatched;
+        state.visibleCount = DISPLAY_BATCH_SIZE;
+        updatePersonalUI();
+        renderGrid();
+      });
+    }
+
+    if (els.surpriseBtn) {
+      els.surpriseBtn.addEventListener("click", () => {
+        const pool = getFilteredAndSortedSeries();
+        const fallbackPool = pool.length ? pool : getOriginScopedSeries();
+        if (!fallbackPool.length) return;
+        const pick = fallbackPool[Math.floor(Math.random() * fallbackPool.length)];
+        openDetailModal(pick.id, els.surpriseBtn);
+      });
+    }
+
+    if (els.clearRecentBtn) {
+      els.clearRecentBtn.addEventListener("click", () => {
+        state.recent = [];
+        saveJsonObject(STORAGE_KEYS.recent, []);
+        renderRecentStrip();
+      });
+    }
+
+    if (els.scrollTopBtn) {
+      window.addEventListener(
+        "scroll",
+        () => {
+          els.scrollTopBtn.hidden = (window.scrollY || 0) < 520;
+        },
+        { passive: true }
+      );
+      els.scrollTopBtn.addEventListener("click", () => {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
+    }
+
     els.sortSelect.addEventListener("change", () => {
       state.sortBy = els.sortSelect.value;
       state.visibleCount = DISPLAY_BATCH_SIZE;
@@ -1313,16 +2279,21 @@
 
     els.resetFiltersBtn.addEventListener("click", () => {
       state.searchQuery = "";
+      state.activeType = "all";
       state.activeOrigin = "eg";
       state.activeGenre = "الكل";
       state.activeYear = "all";
+      state.minRating = 0;
+      state.hideWatched = false;
       state.sortBy = "rating-desc";
       state.visibleCount = DISPLAY_BATCH_SIZE;
       els.searchInput.value = "";
       els.clearSearchBtn.hidden = true;
       if (els.originFilter) els.originFilter.value = "eg";
       els.yearFilter.value = "all";
+      if (els.ratingFilter) els.ratingFilter.value = "0";
       els.sortSelect.value = "rating-desc";
+      updatePersonalUI();
       populateFilters();
       renderAll();
     });
@@ -1340,6 +2311,102 @@
       }
     });
 
+    if (els.openHiddenBtn) {
+      els.openHiddenBtn.addEventListener("click", () => {
+        renderHiddenItemsList();
+        openModal(els.hiddenItemsModal, els.openHiddenBtn);
+      });
+    }
+
+    if (els.restoreAllHiddenBtn) {
+      els.restoreAllHiddenBtn.addEventListener("click", restoreAllHiddenItems);
+    }
+
+    if (els.posterActionFavBtn) {
+      els.posterActionFavBtn.addEventListener("click", () => {
+        const target = state.series.find((s) => s.id === state.actionTargetId);
+        closeModal(els.posterActionModal);
+        if (target) toggleFavorite(target);
+      });
+    }
+
+    if (els.posterActionWatchedBtn) {
+      els.posterActionWatchedBtn.addEventListener("click", () => {
+        const target = state.series.find((s) => s.id === state.actionTargetId);
+        closeModal(els.posterActionModal);
+        if (target) toggleWatched(target);
+      });
+    }
+
+    if (els.posterActionHideBtn) {
+      els.posterActionHideBtn.addEventListener("click", () => {
+        const target = state.series.find((s) => s.id === state.actionTargetId);
+        closeModal(els.posterActionModal);
+        if (target) hideItem(target);
+      });
+    }
+
+    if (els.posterActionDetailsBtn) {
+      els.posterActionDetailsBtn.addEventListener("click", () => {
+        const targetId = state.actionTargetId;
+        closeModal(els.posterActionModal);
+        if (targetId) openDetailModal(targetId);
+      });
+    }
+
+    if (els.btnFavFromModal) {
+      els.btnFavFromModal.addEventListener("click", () => {
+        const target = state.series.find((s) => s.id === state.selectedId);
+        if (target) toggleFavorite(target);
+      });
+    }
+
+    if (els.btnWatchedFromModal) {
+      els.btnWatchedFromModal.addEventListener("click", () => {
+        const target = state.series.find((s) => s.id === state.selectedId);
+        if (target) toggleWatched(target);
+      });
+    }
+
+    if (els.btnShareFromModal) {
+      els.btnShareFromModal.addEventListener("click", async () => {
+        const target = state.series.find((s) => s.id === state.selectedId);
+        if (!target) return;
+        const kindWord = target.media_type === "movie" ? "فيلم" : "مسلسل";
+        const text = `${kindWord} ${target.title}${target.year ? ` (${target.year})` : ""}${target.rating > 0 ? ` — تقييم ${formatRating(target.rating)}/10` : ""}`;
+        try {
+          if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+            await navigator.share({ title: target.title, text });
+            return;
+          }
+          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            showToast("تم نسخ تفاصيل العمل للمشاركة");
+            return;
+          }
+        } catch {
+          // تجاهل إلغاء المشاركة
+          return;
+        }
+        showToast(text);
+      });
+    }
+
+    if (els.modalUserNote) {
+      els.modalUserNote.addEventListener("input", () => {
+        if (!state.selectedId) return;
+        saveItemUserMeta(state.selectedId, { note: els.modalUserNote.value });
+      });
+    }
+
+    if (els.btnHideFromModal) {
+      els.btnHideFromModal.addEventListener("click", () => {
+        const target = state.series.find((s) => s.id === state.selectedId);
+        closeModal(els.detailModal);
+        if (target) hideItem(target);
+      });
+    }
+
     // إغلاق النوافذ بالزر أو بالضغط على الخلفية
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1348,15 +2415,25 @@
       });
     });
 
-    [els.detailModal, els.tmdbModal, els.iosInstallModal].filter(Boolean).forEach((modal) => {
-      modal.addEventListener("click", (e) => {
-        if (e.target === modal) closeModal(modal);
+    [
+      els.detailModal,
+      els.tmdbModal,
+      els.iosInstallModal,
+      els.posterActionModal,
+      els.hiddenItemsModal,
+    ]
+      .filter(Boolean)
+      .forEach((modal) => {
+        modal.addEventListener("click", (e) => {
+          if (e.target === modal) closeModal(modal);
+        });
       });
-    });
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        if (els.iosInstallModal && !els.iosInstallModal.hidden) closeModal(els.iosInstallModal);
+        if (els.posterActionModal && !els.posterActionModal.hidden) closeModal(els.posterActionModal);
+        else if (els.hiddenItemsModal && !els.hiddenItemsModal.hidden) closeModal(els.hiddenItemsModal);
+        else if (els.iosInstallModal && !els.iosInstallModal.hidden) closeModal(els.iosInstallModal);
         else if (!els.tmdbModal.hidden) closeModal(els.tmdbModal);
         else if (!els.detailModal.hidden) closeModal(els.detailModal);
       }
@@ -1509,6 +2586,9 @@
   function init() {
     try {
       updateTmdbStatusUI();
+      updateHiddenUI();
+      updatePersonalUI();
+      renderRecentStrip();
       bindEvents();
       setupPWA();
       loadData();

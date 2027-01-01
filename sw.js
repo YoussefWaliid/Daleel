@@ -1,9 +1,9 @@
-const CACHE_NAME = "daleel-pwa-v6";
+const CACHE_NAME = "daleel-pwa-v9";
 const APP_SHELL = [
   "./",
   "./index.html",
-  "./style.css?v=6",
-  "./app.js?v=6",
+  "./style.css?v=9",
+  "./app.js?v=9",
   "./data.json",
   "./manifest.webmanifest",
   "./icons/icon.svg",

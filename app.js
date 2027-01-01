@@ -80,11 +80,13 @@
     statTotal: document.getElementById("statTotal"),
     statAvg: document.getElementById("statAvg"),
     openTmdbBtn: document.getElementById("openTmdbBtn"),
-    tmdbStatusDot: document.getElementById("tmdbStatusDot"),
+    tmdbBtnLabel: document.getElementById("tmdbBtnLabel"),
+    spotlightSection: document.getElementById("spotlightSection"),
 
     searchInput: document.getElementById("searchInput"),
     clearSearchBtn: document.getElementById("clearSearchBtn"),
     originFilter: document.getElementById("originFilter"),
+    originButtons: Array.from(document.querySelectorAll(".segment-btn[data-origin]")),
     yearFilter: document.getElementById("yearFilter"),
     sortSelect: document.getElementById("sortSelect"),
     genreChips: document.getElementById("genreChips"),
@@ -210,10 +212,11 @@
     top.appendChild(createEl("span", "pf-year", item.year || ""));
 
     const bottom = createEl("div", "pf-bottom");
+    bottom.appendChild(createEl("div", "pf-rule"));
     bottom.appendChild(createEl("div", "pf-title", item.title));
     const metaParts = [item.country, item.genres?.[0]].filter(Boolean);
     if (metaParts.length) {
-      bottom.appendChild(createEl("div", "pf-meta", metaParts.join(" • ")));
+      bottom.appendChild(createEl("div", "pf-meta", metaParts.join(" · ")));
     }
 
     wrap.append(top, bottom);
@@ -229,6 +232,7 @@
       img.alt = `بوستر مسلسل ${item.title}`;
       img.loading = "lazy";
       img.decoding = "async";
+      img.referrerPolicy = "no-referrer";
       img.addEventListener("error", () => {
         img.replaceWith(buildPosterFallback(item));
       });
@@ -319,7 +323,10 @@
 
   function updateTmdbStatusUI() {
     const active = state.tmdb.enabled && Boolean(state.tmdb.apiKey);
-    els.tmdbStatusDot.classList.toggle("active", active);
+    els.openTmdbBtn.classList.toggle("is-active", active);
+    if (els.tmdbBtnLabel) {
+      els.tmdbBtnLabel.textContent = active ? "TMDB مفعّل" : "إعدادات TMDB";
+    }
     els.openTmdbBtn.title = active
       ? "الربط مع TMDB مفعّل"
       : "انقر لضبط أو تفعيل الربط مع TMDB API";
@@ -904,6 +911,15 @@
     els.yearFilter.value = years.includes(Number(state.activeYear)) ? state.activeYear : "all";
     state.activeYear = els.yearFilter.value;
     if (els.originFilter) els.originFilter.value = state.activeOrigin;
+    updateOriginButtonStates();
+  }
+
+  function updateOriginButtonStates() {
+    els.originButtons.forEach((btn) => {
+      const isActive = btn.getAttribute("data-origin") === state.activeOrigin;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+    });
   }
 
   function isEgyptianSeries(item) {
@@ -984,11 +1000,87 @@
     }
 
     const formatted = formatDateArabic(state.lastUpdated);
-    els.lastUpdated.textContent = formatted ? `آخر تحديث للبيانات: ${formatted}` : "";
+    els.lastUpdated.textContent = formatted ? `آخر تحديث: ${formatted}` : "بيانات محلية";
+  }
+
+  function renderSpotlight() {
+    if (!els.spotlightSection) return;
+    const scoped = getOriginScopedSeries();
+    if (!scoped.length) {
+      els.spotlightSection.hidden = true;
+      els.spotlightSection.innerHTML = "";
+      return;
+    }
+
+    const featured = [...scoped].sort(
+      (a, b) => (b.rating || 0) - (a.rating || 0) || (b.votes || 0) - (a.votes || 0)
+    )[0];
+
+    els.spotlightSection.innerHTML = "";
+    const card = createEl("article", "spotlight-card");
+
+    const posterCol = createEl("div", "spotlight-poster");
+    posterCol.appendChild(buildPosterMedia(featured));
+
+    const body = createEl("div", "spotlight-body");
+    body.appendChild(createEl("span", "spotlight-kicker", "الأعلى تقييماً في هذه القائمة"));
+    body.appendChild(createEl("h2", "spotlight-title", featured.title));
+
+    const meta = createEl("div", "spotlight-meta tabular-nums");
+    if (featured.rating > 0) {
+      const ratingEl = createEl("span", "spotlight-rating");
+      ratingEl.append(createStarIcon(14), createEl("span", "", `${formatRating(featured.rating)} / 10`));
+      meta.appendChild(ratingEl);
+    }
+    const parts = [
+      featured.year,
+      featured.country,
+      featured.displayEpisodes ? `${featured.displayEpisodes} حلقة` : null,
+      featured.genres?.length ? featured.genres.slice(0, 3).join(" · ") : null,
+    ].filter(Boolean);
+    parts.forEach((part) => {
+      if (meta.childNodes.length) {
+        const sep = createEl("span", "", "·");
+        sep.setAttribute("aria-hidden", "true");
+        meta.appendChild(sep);
+      }
+      meta.appendChild(createEl("span", "", String(part)));
+    });
+    body.appendChild(meta);
+
+    if (featured.displaySynopsis) {
+      body.appendChild(createEl("p", "spotlight-synopsis", featured.displaySynopsis));
+    }
+
+    if (featured.displayCast?.length) {
+      body.appendChild(
+        createEl("p", "spotlight-cast", `بطولة: ${featured.displayCast.slice(0, 4).join(" · ")}`)
+      );
+    }
+
+    const actions = createEl("div", "spotlight-actions");
+    const detailBtn = createEl("button", "btn btn-primary", "عرض التفاصيل والتقييمات");
+    detailBtn.type = "button";
+    detailBtn.addEventListener("click", () => openDetailModal(featured.id, detailBtn));
+    actions.appendChild(detailBtn);
+
+    if (featured.elcinema_url) {
+      const extLink = createEl("a", "btn btn-secondary", "صفحة ElCinema");
+      extLink.href = featured.elcinema_url;
+      extLink.target = "_blank";
+      extLink.rel = "noopener noreferrer";
+      actions.appendChild(extLink);
+    }
+
+    body.appendChild(actions);
+    card.append(posterCol, body);
+    els.spotlightSection.appendChild(card);
+    els.spotlightSection.hidden = false;
   }
 
   function renderAll() {
     updateHeaderStats();
+    renderSpotlight();
     renderGrid();
     updateLoadMoreUI();
   }
@@ -1007,8 +1099,8 @@
 
     els.resultsCount.textContent =
       list.length === scoped.length
-        ? `عرض ${list.length} مسلسل (${originLabel})`
-        : `عرض ${list.length} من أصل ${scoped.length} مسلسل (${originLabel})`;
+        ? `عرض ${list.length} مسلسل · ${originLabel}`
+        : `عرض ${list.length} من أصل ${scoped.length} مسلسل · ${originLabel}`;
 
     if (list.length === 0) {
       els.emptyState.hidden = false;
@@ -1028,35 +1120,21 @@
       frame.appendChild(buildPosterMedia(item));
 
       const ratingBadge = createEl("span", "rating-badge");
-      ratingBadge.append(createStarIcon(13), createEl("span", "", formatRating(item.rating)));
+      ratingBadge.append(createStarIcon(12), createEl("span", "", formatRating(item.rating)));
       frame.appendChild(ratingBadge);
-
-      if (item.tmdb?.posterUrl && state.tmdb.enabled) {
-        frame.appendChild(createEl("span", "source-badge-corner", "TMDB"));
-      }
 
       const body = createEl("div", "card-body");
       body.appendChild(createEl("h2", "card-title", item.title));
 
-      const meta = createEl("div", "card-meta");
       const metaBits = [
         item.year,
         item.country,
         item.displayEpisodes ? `${item.displayEpisodes} حلقة` : null,
       ].filter(Boolean);
-      meta.textContent = metaBits.join(" • ");
-      body.appendChild(meta);
+      body.appendChild(createEl("p", "card-meta", metaBits.join(" · ")));
 
       if (item.genres.length) {
-        const genresEl = createEl("div", "card-genres");
-        item.genres.slice(0, 3).forEach((g) => {
-          genresEl.appendChild(createEl("span", "mini-tag", g));
-        });
-        body.appendChild(genresEl);
-      }
-
-      if (item.displayCast?.length) {
-        body.appendChild(createEl("p", "card-cast", item.displayCast.slice(0, 3).join("، ")));
+        body.appendChild(createEl("p", "card-genres", item.genres.slice(0, 3).join(" · ")));
       }
 
       card.append(frame, body);
@@ -1104,49 +1182,50 @@
     // البيانات الأساسية
     els.modalMetaRow.innerHTML = "";
     const metaItems = [
-      item.year ? `سنة الإنتاج: ${item.year}` : null,
-      item.country ? `الدولة: ${item.country}` : null,
-      item.displayEpisodes ? `عدد الحلقات: ${item.displayEpisodes}` : null,
+      item.year,
+      item.country,
+      item.displayEpisodes ? `${item.displayEpisodes} حلقة` : null,
     ].filter(Boolean);
-    metaItems.forEach((txt) => els.modalMetaRow.appendChild(createEl("span", "", txt)));
+    metaItems.forEach((txt, idx) => {
+      if (idx > 0) {
+        const sep = createEl("span", "", "·");
+        sep.setAttribute("aria-hidden", "true");
+        els.modalMetaRow.appendChild(sep);
+      }
+      els.modalMetaRow.appendChild(createEl("span", "", String(txt)));
+    });
 
     // التقييمات مع توضيح المصدر
     els.modalRatingsBox.innerHTML = "";
     if (item.rating > 0) {
-      const pill = createEl("div", "rating-pill");
-      pill.appendChild(createStarIcon(16));
+      const readout = createEl("div", "rating-readout");
+      readout.appendChild(createStarIcon(16));
       const score = createEl("span", "score", formatRating(item.rating));
       score.appendChild(createEl("small", "", " / 10"));
-      pill.append(score, createEl("span", "source-label", item.rating_source || "ElCinema"));
-      els.modalRatingsBox.appendChild(pill);
+      readout.append(score, createEl("span", "source-label", item.rating_source || "ElCinema"));
+      els.modalRatingsBox.appendChild(readout);
     }
 
     if (item.tmdb?.rating > 0 && state.tmdb.enabled && item.rating_source !== "TMDB") {
-      const tmdbPill = createEl("div", "rating-pill");
-      tmdbPill.appendChild(createStarIcon(16));
+      const tmdbReadout = createEl("div", "rating-readout");
+      tmdbReadout.appendChild(createStarIcon(16));
       const score = createEl("span", "score", formatRating(item.tmdb.rating));
       score.appendChild(createEl("small", "", " / 10"));
-      tmdbPill.append(score, createEl("span", "source-label", "TMDB"));
-      els.modalRatingsBox.appendChild(tmdbPill);
+      tmdbReadout.append(score, createEl("span", "source-label", "TMDB"));
+      els.modalRatingsBox.appendChild(tmdbReadout);
     }
 
     // التصنيفات
-    els.modalGenres.innerHTML = "";
-    item.genres.forEach((g) => els.modalGenres.appendChild(createEl("span", "mini-tag", g)));
+    els.modalGenres.textContent = item.genres.join(" · ");
 
     // القصة
     els.modalSynopsis.textContent =
       item.displaySynopsis || "لا تتوفر نبذة عن القصة حالياً. يمكنك تفعيل TMDB لاستكمالها تلقائياً.";
 
     // الأبطال
-    els.modalCast.innerHTML = "";
-    if (item.displayCast?.length) {
-      item.displayCast.forEach((actor) => {
-        els.modalCast.appendChild(createEl("span", "cast-chip", actor));
-      });
-    } else {
-      els.modalCast.appendChild(createEl("span", "detail-synopsis", "غير متوفر حالياً."));
-    }
+    els.modalCast.textContent = item.displayCast?.length
+      ? item.displayCast.join(" · ")
+      : "غير متوفر حالياً.";
 
     // الروابط السريعة
     const searchPhrase = `مسلسل ${item.title}${item.year ? ` ${item.year}` : ""}`;
@@ -1196,10 +1275,22 @@
       renderGrid();
     });
 
-    els.originFilter.addEventListener("change", () => {
-      state.activeOrigin = els.originFilter.value;
-      populateFilters();
-      renderAll();
+    if (els.originFilter) {
+      els.originFilter.addEventListener("change", () => {
+        state.activeOrigin = els.originFilter.value;
+        populateFilters();
+        renderAll();
+      });
+    }
+
+    els.originButtons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextOrigin = btn.getAttribute("data-origin") || "eg";
+        state.activeOrigin = nextOrigin;
+        if (els.originFilter) els.originFilter.value = nextOrigin;
+        populateFilters();
+        renderAll();
+      });
     });
 
     els.yearFilter.addEventListener("change", () => {
@@ -1220,7 +1311,7 @@
       state.sortBy = "rating-desc";
       els.searchInput.value = "";
       els.clearSearchBtn.hidden = true;
-      els.originFilter.value = "eg";
+      if (els.originFilter) els.originFilter.value = "eg";
       els.yearFilter.value = "all";
       els.sortSelect.value = "rating-desc";
       populateFilters();

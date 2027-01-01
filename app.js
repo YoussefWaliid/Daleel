@@ -58,6 +58,7 @@
     discoveredSeries: [],
     series: [],
     lastUpdated: "",
+    activeOrigin: "eg",
     activeGenre: "الكل",
     activeYear: "all",
     sortBy: "rating-desc",
@@ -83,6 +84,7 @@
 
     searchInput: document.getElementById("searchInput"),
     clearSearchBtn: document.getElementById("clearSearchBtn"),
+    originFilter: document.getElementById("originFilter"),
     yearFilter: document.getElementById("yearFilter"),
     sortSelect: document.getElementById("sortSelect"),
     genreChips: document.getElementById("genreChips"),
